@@ -390,8 +390,15 @@ impl Engine {
                 .into_iter()
                 .filter(|r| r.name == c.name && !c.existing_ids.contains(&r.id));
             let first = found.next();
-            let unique = first.is_some() && found.next().is_none();
-            (unique, first.is_none(), if unique { first } else { None })
+            let confirmed = first
+                .as_ref()
+                .is_some_and(|resource| self.adapter.has_create_id(resource))
+                && found.next().is_none();
+            (
+                confirmed,
+                first.is_none(),
+                if confirmed { first } else { None },
+            )
         } else {
             let after = self
                 .adapter
@@ -685,6 +692,16 @@ impl Engine {
             undoes: i.undoes,
         };
         let send_patch = sent_patch(&c);
+        let guard = self
+            .adapter
+            .guard(&Planned {
+                action: c.action,
+                kind: c.kind,
+                current: c.before.as_ref(),
+                patch: &send_patch,
+            })
+            .await
+            .map_err(|e| sanitized_error(e, &secrets, &short))?;
         if c.action == Action::Update && send_patch.is_empty() {
             if let Some(id) = &c.vendor_id
                 && let Some(expected) = self.store.expected(&self.scope, c.kind, id)?
@@ -708,17 +725,7 @@ impl Engine {
             }
             return Ok(result);
         }
-        match self
-            .adapter
-            .guard(&Planned {
-                action: c.action,
-                kind: c.kind,
-                current: c.before.as_ref(),
-                patch: &send_patch,
-            })
-            .await
-            .map_err(|e| sanitized_error(e, &secrets, &short))?
-        {
+        match guard {
             GuardFinding::Safe => {}
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
@@ -831,6 +838,9 @@ impl Engine {
                     .observe(&c, false)
                     .await
                     .unwrap_or((Outcome::Unknown, None));
+                if outcome != Outcome::Succeeded {
+                    result.warnings.push(error.message.clone());
+                }
                 (
                     outcome,
                     after,

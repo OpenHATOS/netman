@@ -14,6 +14,7 @@ use netman_core::{
 };
 use reqwest::Method;
 use secrecy::SecretString;
+use std::time::Duration;
 
 pub struct UnifiAdapter {
     client: Client,
@@ -25,8 +26,20 @@ impl UnifiAdapter {
     /// # Errors
     /// Returns an error for invalid credentials or TLS configuration.
     pub fn connect(cfg: &ControllerConfig, key: SecretString) -> Result<Self> {
+        Self::connect_with_timeout(cfg, key, Duration::from_secs(30))
+    }
+
+    /// Configure an adapter with a custom request timeout.
+    ///
+    /// # Errors
+    /// Returns an error for invalid credentials or TLS configuration.
+    pub fn connect_with_timeout(
+        cfg: &ControllerConfig,
+        key: SecretString,
+        timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
-            client: Client::connect(cfg, key)?,
+            client: Client::connect(cfg, key, timeout)?,
         })
     }
 }
@@ -90,6 +103,14 @@ impl Adapter for UnifiAdapter {
         }
         Ok(Some(r))
     }
+    fn has_create_id(&self, resource: &Resource) -> bool {
+        resource.kind != Kind::Networks
+            || resource
+                .settings
+                .get("external_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+    }
     async fn create(
         &self,
         kind: Kind,
@@ -125,6 +146,9 @@ impl Adapter for UnifiAdapter {
         }
         if planned.action == Action::Create {
             return Ok(GuardFinding::Safe);
+        }
+        if let Some(current) = planned.current {
+            networks::check_protection(current, planned.action)?;
         }
         Ok(GuardFinding::Risky(vec![
             "connection check is not available yet".into(),

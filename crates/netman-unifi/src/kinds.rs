@@ -6,7 +6,15 @@ use netman_core::{
 use serde_json::Value;
 
 const BASE: KindSchema = KindSchema {
-    read_only: &["_id", "id", "external_id", "site_id", "metadata", "attr_*"],
+    read_only: &[
+        "_id",
+        "id",
+        "external_id",
+        "legacy_id",
+        "site_id",
+        "metadata",
+        "attr_*",
+    ],
     secret: &[
         "x_*",
         "passphrase",

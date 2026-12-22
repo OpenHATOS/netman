@@ -24,6 +24,10 @@ pub trait Adapter: Send + Sync {
     async fn info(&self) -> Result<ControllerInfo, VendorError>;
     async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError>;
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError>;
+    /// Whether a listed resource has the ID needed to confirm its creation.
+    fn has_create_id(&self, _resource: &Resource) -> bool {
+        true
+    }
     async fn create(&self, kind: Kind, settings: &Settings) -> Result<String, VendorError>;
     async fn update(&self, current: &Resource, patch: &Settings) -> Result<(), VendorError>;
     async fn delete(&self, current: &Resource) -> Result<(), VendorError>;

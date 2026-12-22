@@ -6,6 +6,7 @@ use netman_core::{
     catalog::Verb,
     error::{Delivery, Error, Result, VendorError},
     model::{Kind, Resource, Settings, matches},
+    store::Action,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -30,11 +31,19 @@ pub fn settings_from_inputs(verb: Verb, inputs: &Settings) -> Result<Settings> {
             patch.insert(key.into(), value.clone());
         }
     }
-    if patch.contains_key("vlan") {
-        patch.insert("vlan_enabled".into(), json!(true));
-    }
     if let Some(settings) = inputs.get("settings") {
         for (key, value) in settings.as_object().ok_or_else(|| usage("settings"))? {
+            if let Some(vendor_key) = match key.as_str() {
+                "subnet" => Some("ip_subnet"),
+                "dhcp" => Some("dhcpd_enabled"),
+                "dhcp_start" => Some("dhcpd_start"),
+                "dhcp_stop" => Some("dhcpd_stop"),
+                _ => None,
+            } {
+                return Err(Error::Usage(format!(
+                    "setting {key} must use vendor key {vendor_key}"
+                )));
+            }
             if matches(kinds::schema(Kind::Networks).read_only, key)
                 || (verb == Verb::Update && key == "purpose")
             {
@@ -45,6 +54,9 @@ pub fn settings_from_inputs(verb: Verb, inputs: &Settings) -> Result<Settings> {
             }
             patch.insert(key.clone(), value.clone());
         }
+    }
+    if patch.contains_key("vlan") {
+        patch.entry("vlan_enabled").or_insert(json!(true));
     }
     validate(&patch)?;
     if verb == Verb::Create {
@@ -123,14 +135,22 @@ fn allowed_purpose(settings: &Settings) -> bool {
     )
 }
 
-pub fn editable(current: &Resource) -> std::result::Result<(), VendorError> {
+pub fn check_protection(
+    current: &Resource,
+    action: Action,
+) -> std::result::Result<(), VendorError> {
     if !allowed_purpose(&current.settings) {
         return Err(failure(
             Delivery::Rejected,
             "network purpose is not editable",
         ));
     }
-    for key in ["attr_no_delete", "attr_no_edit", "attr_hidden_id"] {
+    let protected: &[&str] = match action {
+        Action::Update => &["attr_no_edit"],
+        Action::Delete => &["attr_no_delete", "attr_hidden_id"],
+        Action::Create => &[],
+    };
+    for &key in protected {
         if current
             .settings
             .get(key)
@@ -174,11 +194,37 @@ pub async fn create(
     let data = client
         .legacy(Method::POST, "rest/networkconf", Some(&body))
         .await?;
-    data.first()
-        .and_then(|v| v["external_id"].as_str().or_else(|| v["_id"].as_str()))
-        .filter(|s| !s.trim().is_empty())
+    let created = data
+        .first()
+        .ok_or_else(|| failure(Delivery::Unknown, "missing created network external_id"))?;
+    if let Some(external_id) = nonempty_id(created, "external_id") {
+        return Ok(external_id.to_owned());
+    }
+    let internal_id = nonempty_id(created, "_id").ok_or_else(|| {
+        failure(
+            Delivery::Unknown,
+            "missing created network external_id and _id",
+        )
+    })?;
+    let networks = client
+        .legacy(Method::GET, "rest/networkconf", None)
+        .await
+        .map_err(|_| {
+            failure(
+                Delivery::Unknown,
+                "could not read created network external_id",
+            )
+        })?;
+    networks
+        .iter()
+        .find(|network| nonempty_id(network, "_id") == Some(internal_id))
+        .and_then(|network| nonempty_id(network, "external_id"))
         .map(str::to_owned)
-        .ok_or_else(|| failure(Delivery::Unknown, "missing created network ID"))
+        .ok_or_else(|| failure(Delivery::Unknown, "created network external_id not found"))
+}
+
+fn nonempty_id<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+    record[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
 pub async fn update(
@@ -186,7 +232,7 @@ pub async fn update(
     current: &Resource,
     patch: &Settings,
 ) -> std::result::Result<(), VendorError> {
-    editable(current)?;
+    check_protection(current, Action::Update)?;
     for key in patch.keys() {
         if matches(kinds::schema(Kind::Networks).read_only, key) || key == "purpose" {
             return Err(failure(
@@ -202,7 +248,7 @@ pub async fn update(
     Ok(())
 }
 pub async fn delete(client: &Client, current: &Resource) -> std::result::Result<(), VendorError> {
-    editable(current)?;
+    check_protection(current, Action::Delete)?;
     let path = format!("networks/{}", id(&current.settings, "external_id")?);
     client.official(Method::DELETE, &path, None).await?;
     Ok(())

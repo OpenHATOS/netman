@@ -1,6 +1,7 @@
 use netman_core::{
     config::ControllerConfig,
     error::{Delivery, Error, Result, VendorError},
+    model::{Kind, matches},
 };
 use reqwest::{
     Method,
@@ -107,6 +108,7 @@ fn map_error(error: &unifly_api::Error) -> VendorError {
         ApiError::Integration { status, .. } => status_error(*status),
         ApiError::SessionApi { message } => message
             .strip_prefix("HTTP ")
+            .or_else(|| message.strip_prefix("UniFi OS error "))
             .and_then(|s| s.get(..3))
             .and_then(|s| s.parse().ok())
             .map_or_else(
@@ -125,7 +127,7 @@ fn array(value: &Value) -> std::result::Result<Vec<Value>, VendorError> {
 }
 
 impl Client {
-    pub fn connect(cfg: &ControllerConfig, key: SecretString) -> Result<Self> {
+    pub fn connect(cfg: &ControllerConfig, key: SecretString, timeout: Duration) -> Result<Self> {
         let mut header = HeaderValue::from_str(key.expose_secret())
             .map_err(|_| Error::Config("invalid API key header value".into()))?;
         header.set_sensitive(true);
@@ -139,7 +141,7 @@ impl Client {
             } else {
                 TlsMode::System
             },
-            timeout: Duration::from_secs(30),
+            timeout,
             cookie_jar: None,
         };
         // unifly's builder cannot set a redirect policy. reqwest's default
@@ -188,8 +190,7 @@ impl Client {
             ]
             .iter()
             .any(|header| message.to_ascii_lowercase().contains(header))
-            || message.contains(['{', '}', '\r', '\n'])
-            || body.is_some_and(|b| contains_body_value(message, b))
+            || body.is_some_and(|b| contains_secret_value(message, b, false))
         {
             None
         } else {
@@ -438,12 +439,20 @@ fn preview_field(raw: &str, field: &str) -> Option<Value> {
         .ok()
 }
 
-fn contains_body_value(message: &str, body: &Value) -> bool {
+fn contains_secret_value(message: &str, body: &Value, secret: bool) -> bool {
     match body {
-        Value::String(s) => !s.is_empty() && message.contains(s),
-        Value::Array(items) => items.iter().any(|v| contains_body_value(message, v)),
-        Value::Object(fields) => fields.values().any(|v| contains_body_value(message, v)),
-        _ => serde_json::from_str::<Value>(message).is_ok_and(|value| &value == body),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            contains_secret_value(
+                message,
+                value,
+                secret || matches(crate::kinds::schema(Kind::Networks).secret, key),
+            )
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|v| contains_secret_value(message, v, secret)),
+        Value::String(s) => secret && !s.is_empty() && message.contains(s),
+        _ => secret && !body.is_null() && message.contains(&body.to_string()),
     }
 }
 
@@ -498,7 +507,8 @@ mod tests {
             ca_file: None,
             tls_insecure: false,
         };
-        let client = Client::connect(&cfg, "example-value".into()).unwrap();
+        let client =
+            Client::connect(&cfg, "example-value".into(), Duration::from_secs(30)).unwrap();
         Mock::given(method("DELETE"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -525,7 +535,7 @@ mod tests {
             ca_file: None,
             tls_insecure: false,
         };
-        let client = Client::connect(&cfg, "invented-key".into()).unwrap();
+        let client = Client::connect(&cfg, "invented-key".into(), Duration::from_secs(30)).unwrap();
         let body = json!({"password":"invented-password"});
         for (message, expected) in [
             ("invalid input", true),

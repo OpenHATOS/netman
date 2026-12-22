@@ -20,7 +20,10 @@ fn settings(v: Value) -> Settings {
     settings
 }
 fn adapter(s: &MockServer) -> UnifiAdapter {
-    UnifiAdapter::connect(
+    adapter_with_timeout(s, std::time::Duration::from_secs(30))
+}
+fn adapter_with_timeout(s: &MockServer, timeout: std::time::Duration) -> UnifiAdapter {
+    UnifiAdapter::connect_with_timeout(
         &ControllerConfig {
             vendor: "unifi".into(),
             url: s.uri().parse().unwrap(),
@@ -30,6 +33,7 @@ fn adapter(s: &MockServer) -> UnifiAdapter {
             tls_insecure: false,
         },
         "invented-value".into(),
+        timeout,
     )
     .unwrap()
 }
@@ -123,7 +127,7 @@ async fn create_returns_external_id() {
     let restored = json!({"name":"lab","purpose":"guest","custom":true});
     write(&s, "POST", LEGACY, restored.clone(), ok()).await;
     let mut snapshot = settings(restored);
-    snapshot.extend(settings(json!({"_id":"old-internal","external_id":"old-external","site_id":"old-site","attr_no_edit":false})));
+    snapshot.extend(settings(json!({"_id":"old-internal","external_id":"old-external","site_id":"old-site","legacy_id":"old-legacy","attr_no_edit":false})));
     assert_eq!(
         a.create(Kind::Networks, &snapshot).await.unwrap(),
         "external-42"
@@ -173,7 +177,7 @@ async fn inputs_are_validated() {
 async fn read_only_settings_are_refused() {
     let s = MockServer::start().await;
     let a = adapter(&s);
-    for key in ["_id", "purpose"] {
+    for key in ["_id", "purpose", "legacy_id"] {
         assert!(
             matches!(map(&a,Verb::Update,json!({"settings":{key:"x"}})),Err(Error::Usage(m)) if m.contains(key))
         );
@@ -184,7 +188,7 @@ async fn read_only_settings_are_refused() {
     ));
 }
 #[tokio::test]
-async fn guards_and_protected_networks() {
+async fn guard_findings_for_unprotected_networks() {
     let s = MockServer::start().await;
     let a = adapter(&s);
     for action in [Action::Create, Action::Update, Action::Delete] {
@@ -204,27 +208,86 @@ async fn guards_and_protected_networks() {
             assert!(matches!(finding,GuardFinding::Risky(r) if r.join(" ").contains("connection")));
         }
     }
-    for key in [
-        "attr_no_delete",
-        "attr_no_edit",
-        "attr_hidden_id",
-        "purpose",
+}
+
+#[tokio::test]
+async fn guards_and_protected_networks() {
+    let s = MockServer::start().await;
+    let a = adapter(&s);
+    for (key, value, update_blocked, delete_blocked) in [
+        ("attr_no_delete", json!(true), false, true),
+        ("attr_no_edit", json!(true), true, false),
+        ("attr_hidden_id", json!(true), false, true),
+        ("purpose", json!("wan"), true, true),
+        ("purpose", json!("remote-user-vpn"), true, true),
     ] {
+        s.reset().await;
         let mut r = current();
-        r.settings.insert(
-            key.into(),
-            if key == "purpose" {
-                json!("wan")
+        r.settings.insert(key.into(), value);
+        Mock::given(method("PUT"))
+            .respond_with(ok())
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"id":"site-42","internalReference":"default"}],"totalCount":1}),
+            ))
+            .mount(&s)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        for (action, blocked) in [
+            (Action::Update, update_blocked),
+            (Action::Delete, delete_blocked),
+        ] {
+            let finding = a
+                .guard(&Planned {
+                    action,
+                    kind: Kind::Networks,
+                    current: Some(&r),
+                    patch: &Settings::new(),
+                })
+                .await;
+            if blocked {
+                assert!(
+                    matches!(finding, Err(e) if e.delivery == Delivery::Rejected && e.message.contains(key))
+                );
             } else {
-                json!(true)
-            },
+                assert!(matches!(finding, Ok(GuardFinding::Risky(_))));
+            }
+            let result = if action == Action::Update {
+                a.update(&r, &settings(json!({"vlan":30}))).await
+            } else {
+                a.delete(&r).await
+            };
+            if blocked {
+                assert!(
+                    matches!(result,Err(e) if e.delivery==Delivery::Rejected && e.message.contains(key))
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+        let requests = s.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .count(),
+            usize::from(!update_blocked)
         );
         assert_eq!(
-            a.update(&r, &Settings::new()).await.unwrap_err().delivery,
-            Delivery::Rejected
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .count(),
+            usize::from(!delete_blocked)
         );
-        assert_eq!(a.delete(&r).await.unwrap_err().delivery, Delivery::Rejected);
     }
+    s.reset().await;
     let mut r = current();
     r.settings.remove("external_id");
     assert!(
@@ -258,6 +321,12 @@ async fn delivery_and_reason() {
             json!({"error":{"code":403,"message":"permission denied"}}),
             Delivery::Rejected,
             "permission denied",
+        ),
+        (
+            200,
+            json!({"error":{"code":500,"message":"internal error"}}),
+            Delivery::Unknown,
+            "internal error",
         ),
         (
             503,
@@ -342,18 +411,20 @@ async fn connection_failure_is_not_sent() {
 #[tokio::test]
 async fn timeout_after_write_is_unknown() {
     let s = MockServer::start().await;
-    let a = adapter(&s);
+    let a = adapter_with_timeout(&s, std::time::Duration::from_millis(100));
     Mock::given(method("PUT"))
-        .respond_with(ok().set_delay(std::time::Duration::from_secs(31)))
+        .respond_with(ok().set_delay(std::time::Duration::from_millis(500)))
         .expect(1)
         .mount(&s)
         .await;
+    let start = std::time::Instant::now();
     let e = a
         .update(&current(), &settings(json!({"vlan":30})))
         .await
         .unwrap_err();
     assert_eq!(e.delivery, Delivery::Unknown);
     assert_eq!(s.received_requests().await.unwrap().len(), 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -492,4 +563,343 @@ async fn broken_connection_after_write_is_unknown() {
         .unwrap_err();
     assert_eq!(e.delivery, Delivery::Unknown);
     server.join().unwrap();
+}
+
+#[tokio::test]
+async fn settings_vendor_keys_and_create_purpose() {
+    let s = MockServer::start().await;
+    let a = adapter(&s);
+    let mapped = map(
+        &a,
+        Verb::Create,
+        json!({"name":"lab","settings":{"vlan":50}}),
+    )
+    .unwrap();
+    assert_eq!(
+        Value::Object(mapped),
+        json!({"name":"lab","vlan":50,"vlan_enabled":true,"purpose":"vlan-only","networkgroup":"LAN"})
+    );
+    assert_eq!(
+        map(
+            &a,
+            Verb::Update,
+            json!({"vlan":50,"settings":{"vlan_enabled":false}})
+        )
+        .unwrap()["vlan_enabled"],
+        false
+    );
+    for (key, vendor) in [
+        ("subnet", "ip_subnet"),
+        ("dhcp", "dhcpd_enabled"),
+        ("dhcp_start", "dhcpd_start"),
+        ("dhcp_stop", "dhcpd_stop"),
+    ] {
+        assert!(
+            matches!(map(&a,Verb::Update,json!({"settings":{key:"x"}})),Err(Error::Usage(m)) if m.contains(vendor))
+        );
+    }
+    assert!(
+        matches!(map(&a,Verb::Create,json!({"name":"lab","settings":{"purpose":"wan"}})),Err(Error::Usage(m)) if m.contains("purpose"))
+    );
+    assert!(netman_core::model::matches(
+        a.schema(Kind::Wifi).read_only,
+        "legacy_id"
+    ));
+}
+
+#[tokio::test]
+async fn create_reason_preserves_name_but_hides_secret() {
+    let s = MockServer::start().await;
+    let a = adapter(&s);
+    let invented = "invented-sensitive-value";
+    let body = settings(json!({"name":"lab","purpose":"guest","nested":{"password":invented}}));
+    for (message, visible) in [("network lab already exists", true), (invented, false)] {
+        s.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"meta":{"msg":message}})))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let e = a.create(Kind::Networks, &body).await.unwrap_err();
+        assert_eq!(e.message.contains(message), visible);
+        assert_eq!(s.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn create_resolves_external_id_by_internal_id() {
+    let s = MockServer::start().await;
+    let a = adapter(&s);
+    let body = json!({"name":"lab","purpose":"guest"});
+    for found in [true, false] {
+        s.reset().await;
+        write(
+            &s,
+            "POST",
+            LEGACY,
+            body.clone(),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"meta":{"rc":"ok"},"data":[{"_id":"internal-42"}]})),
+        )
+        .await;
+        let rows = if found {
+            json!([{"_id":"other-id","external_id":"other-external","name":"lab"},{"_id":"internal-42","external_id":"external-42","name":"lab"}])
+        } else {
+            json!([{"_id":"other-id","external_id":"other-external","name":"lab"}])
+        };
+        Mock::given(method("GET"))
+            .and(path(LEGACY))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"meta":{"rc":"ok"},"data":rows})),
+            )
+            .mount(&s)
+            .await;
+        let result = a.create(Kind::Networks, &settings(body.clone())).await;
+        if found {
+            assert_eq!(result.unwrap(), "external-42");
+        } else {
+            assert!(
+                matches!(result,Err(e) if e.delivery==Delivery::Unknown && e.message.contains("external_id"))
+            );
+        }
+        assert_eq!(
+            s.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            1
+        );
+    }
+}
+
+use netman_core::{
+    catalog::find,
+    engine::{ChangeOptions, Engine, Request},
+    store::{DbKey, Interface, Origin, Scope, Store},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
+fn engine(s: &MockServer, dir: &tempfile::TempDir) -> Engine {
+    Engine::new(
+        Scope {
+            controller: "test".into(),
+            site: "default".into(),
+        },
+        Arc::new(adapter(s)),
+        Arc::new(Store::open(&dir.path().join("test.db"), &DbKey::from_bytes([9; 32])).unwrap()),
+    )
+}
+fn request(inputs: Value, force: bool, dry_run: bool) -> Request {
+    Request {
+        inputs: settings(inputs),
+        options: ChangeOptions {
+            force,
+            dry_run,
+            ..Default::default()
+        },
+        origin: Origin {
+            interface: Interface::Cli,
+            os_user: "tester".into(),
+            pid: 1,
+            client: None,
+            actor: None,
+            reason: None,
+        },
+    }
+}
+async fn site_mock(s: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/proxy/network/integration/v1/sites"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"data":[{"id":"site-42","internalReference":"default"}],"totalCount":1}),
+        ))
+        .mount(s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-42/networks/external-42",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"external-42"})))
+        .mount(s)
+        .await;
+}
+#[tokio::test]
+async fn protected_network_refuses_before_dry_run_or_history() {
+    let s = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&s, &dir);
+    site_mock(&s).await;
+    let mut r = current();
+    r.settings.extend(settings(
+        json!({"attr_no_edit":true,"attr_no_delete":true,"vlan_enabled":true}),
+    ));
+    Mock::given(method("GET"))
+        .and(path(LEGACY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"meta":{"rc":"ok"},"data":[r.settings]})),
+        )
+        .mount(&s)
+        .await;
+    for (op, inputs, key) in [
+        (
+            "networks_update",
+            json!({"target":"external-42","vlan":30}),
+            "attr_no_edit",
+        ),
+        (
+            "networks_update",
+            json!({"target":"external-42","vlan":20}),
+            "attr_no_edit",
+        ),
+        (
+            "networks_delete",
+            json!({"target":"external-42"}),
+            "attr_no_delete",
+        ),
+    ] {
+        for dry in [true, false] {
+            let e = engine
+                .execute(find(op).unwrap(), request(inputs.clone(), true, dry))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains(key));
+        }
+    }
+    let history = engine
+        .execute(
+            find("changes_list").unwrap(),
+            request(json!({}), false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"], json!([]));
+    assert!(
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+}
+
+#[tokio::test]
+async fn undo_delete_recreates_exact_stored_settings() {
+    let s = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&s, &dir);
+    site_mock(&s).await;
+    let restored = json!({"name":"lab","purpose":"guest","networkgroup":"GUEST","ip_subnet":"192.168.50.1/24","dhcpd_enabled":true,"dhcpd_start":"192.168.50.10","dhcpd_stop":"192.168.50.20","vlan":50,"custom":true});
+    let mut record = settings(restored.clone());
+    record.extend(settings(json!({"_id":"internal-42","external_id":"external-42","legacy_id":"legacy-42","site_id":"site-42","attr_no_edit":false})));
+    let state = Arc::new(AtomicU8::new(0));
+    let read_state = state.clone();
+    Mock::given(method("GET"))
+        .and(path(LEGACY))
+        .respond_with(move |_: &wiremock::Request| {
+            let rows = if read_state.load(Ordering::SeqCst) == 1 {
+                json!([])
+            } else {
+                json!([record])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"meta":{"rc":"ok"},"data":rows}))
+        })
+        .mount(&s)
+        .await;
+    let delete_state = state.clone();
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-42/networks/external-42",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            delete_state.store(1, Ordering::SeqCst);
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(LEGACY))
+        .and(body_json(restored))
+        .respond_with(move |_: &wiremock::Request| {
+            state.store(2, Ordering::SeqCst);
+            ok()
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let deleted = engine
+        .execute(
+            find("networks_delete").unwrap(),
+            request(json!({"target":"external-42"}), true, false),
+        )
+        .await
+        .unwrap();
+    let undone = engine
+        .execute(
+            find("undo").unwrap(),
+            request(json!({"target":deleted["change_id"]}), false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undone["status"], "changed");
+    assert_eq!(
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unresolved_external_id_remains_unknown_in_pipeline() {
+    let s = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&s, &dir);
+    let state = Arc::new(AtomicU8::new(0));
+    let read_state = state.clone();
+    Mock::given(method("GET")).and(path(LEGACY)).respond_with(move |_: &wiremock::Request| {
+        let rows=if read_state.load(Ordering::SeqCst)==0 {json!([])} else {json!([{"_id":"internal-42","name":"lab","purpose":"vlan-only","networkgroup":"LAN","vlan":50,"vlan_enabled":true}])};
+        ResponseTemplate::new(200).set_body_json(json!({"meta":{"rc":"ok"},"data":rows}))
+    }).mount(&s).await;
+    Mock::given(method("POST")).and(path(LEGACY)).and(body_json(json!({"name":"lab","purpose":"vlan-only","networkgroup":"LAN","vlan":50,"vlan_enabled":true}))).respond_with(move |_: &wiremock::Request| {
+        state.store(1,Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(json!({"meta":{"rc":"ok"},"data":[{"_id":"internal-42"}]}))
+    }).expect(1).mount(&s).await;
+    let e = engine
+        .execute(
+            find("networks_create").unwrap(),
+            request(json!({"name":"lab","vlan":50}), false, false),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e,Error::OutcomeUnknown{warnings,..} if warnings.iter().any(|w|w.contains("external_id")))
+    );
+    let history = engine
+        .execute(
+            find("changes_list").unwrap(),
+            request(json!({}), false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"][0]["finish"]["outcome"], "unknown");
+    assert!(history["items"][0]["new"]["vendor_id"].is_null());
+    assert_eq!(
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count(),
+        1
+    );
 }
