@@ -191,6 +191,11 @@ async fn read_only_settings_are_refused() {
 async fn guard_findings_for_unprotected_networks() {
     let s = MockServer::start().await;
     let a = adapter(&s);
+    Mock::given(method("GET"))
+        .and(path(LEGACY))
+        .respond_with(ok())
+        .mount(&s)
+        .await;
     for action in [Action::Create, Action::Update, Action::Delete] {
         let r = current();
         let finding = a

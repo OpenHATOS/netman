@@ -1,4 +1,5 @@
 mod client;
+mod guard;
 mod kinds;
 mod networks;
 
@@ -10,14 +11,15 @@ use netman_core::{
     config::ControllerConfig,
     error::{Delivery, Error, Result, VendorError},
     model::{Kind, KindSchema, Resource, Settings},
-    store::Action,
 };
 use reqwest::Method;
 use secrecy::SecretString;
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 pub struct UnifiAdapter {
     client: Client,
+    controller: reqwest::Url,
+    local_ip: Option<IpAddr>,
 }
 
 impl UnifiAdapter {
@@ -40,7 +42,15 @@ impl UnifiAdapter {
     ) -> Result<Self> {
         Ok(Self {
             client: Client::connect(cfg, key, timeout)?,
+            controller: cfg.url.clone(),
+            local_ip: None,
         })
+    }
+    /// Override the local address used to identify this computer.
+    #[must_use]
+    pub fn with_local_ip(mut self, ip: IpAddr) -> Self {
+        self.local_ip = Some(ip);
+        self
     }
 }
 
@@ -144,14 +154,11 @@ impl Adapter for UnifiAdapter {
         if planned.kind != Kind::Networks {
             return Ok(GuardFinding::PathUnknown("not supported yet".into()));
         }
-        if planned.action == Action::Create {
-            return Ok(GuardFinding::Safe);
-        }
-        if let Some(current) = planned.current {
+        if planned.action != netman_core::store::Action::Create
+            && let Some(current) = planned.current
+        {
             networks::check_protection(current, planned.action)?;
         }
-        Ok(GuardFinding::Risky(vec![
-            "connection check is not available yet".into(),
-        ]))
+        Ok(guard::check(&self.client, &self.controller, self.local_ip, planned).await)
     }
 }
