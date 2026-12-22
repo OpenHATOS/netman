@@ -6,6 +6,7 @@ use age::plugin::{Identity, IdentityPluginV1, ResolveError};
 use netman_core::error::{Error, Result};
 use std::{
     ffi::CString,
+    io::Seek,
     io::{ErrorKind, Read},
     path::Path,
     process::Command,
@@ -13,7 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use yubikey::{Serial, YubiKey};
 use zeroize::Zeroizing;
@@ -28,8 +29,24 @@ fn locked() -> Error {
     Error::Locked("YubiKey unavailable or unable to unlock without interaction".into())
 }
 
+const PLUGIN_LIMIT: Duration = Duration::from_secs(20);
+
 fn plugin_output(program: &Path, action: &str, serial: u32, slot: u8) -> Result<String> {
-    let output = Command::new(program)
+    plugin_output_with_timeout(program, action, serial, slot, PLUGIN_LIMIT)
+}
+
+fn plugin_output_with_timeout(
+    program: &Path,
+    action: &str,
+    serial: u32,
+    slot: u8,
+    limit: Duration,
+) -> Result<String> {
+    // Anonymous files avoid a pipe deadlock if the child fills stdout or
+    // stderr before exiting, and are removed when their handles close.
+    let mut stdout = tempfile::tempfile().map_err(crate::keys::storage)?;
+    let mut stderr = tempfile::tempfile().map_err(crate::keys::storage)?;
+    let mut child = Command::new(program)
         .args([
             action,
             "--serial",
@@ -38,7 +55,9 @@ fn plugin_output(program: &Path, action: &str, serial: u32, slot: u8) -> Result<
             &slot.to_string(),
         ])
         .env("LC_ALL", "C")
-        .output()
+        .stdout(stdout.try_clone().map_err(crate::keys::storage)?)
+        .stderr(stderr.try_clone().map_err(crate::keys::storage)?)
+        .spawn()
         .map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 Error::Config(MISSING_PLUGIN.into())
@@ -46,10 +65,34 @@ fn plugin_output(program: &Path, action: &str, serial: u32, slot: u8) -> Result<
                 Error::Locked(format!("cannot start age-plugin-yubikey: {}", error.kind()))
             }
         })?;
-    if !output.status.success() {
-        return Err(plugin_failure(&output.stderr));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(
+                Duration::from_millis(10).min(limit.saturating_sub(start.elapsed())),
+            ),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Locked("age-plugin-yubikey did not answer".into()));
+            }
+        }
+    };
+    let mut bytes = Vec::new();
+    let output = if status.success() {
+        &mut stdout
+    } else {
+        &mut stderr
+    };
+    output.rewind().map_err(crate::keys::storage)?;
+    output
+        .read_to_end(&mut bytes)
+        .map_err(crate::keys::storage)?;
+    if !status.success() {
+        return Err(plugin_failure(&bytes));
     }
-    String::from_utf8(output.stdout).map_err(|_| locked())
+    String::from_utf8(bytes).map_err(|_| locked())
 }
 
 fn plugin_failure(stderr: &[u8]) -> Error {
@@ -412,6 +455,18 @@ mod tests {
         assert!(
             matches!(error, Error::Locked(message) if message == format!("failure{}", "x".repeat(193)))
         );
+    }
+
+    #[test]
+    fn plugin_process_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stub(&dir, "#!/bin/sh\nexec sleep 10\n");
+        let start = std::time::Instant::now();
+        let error =
+            plugin_output_with_timeout(&path, "--identity", 123, 1, Duration::from_millis(50))
+                .unwrap_err();
+        assert!(matches!(&error, Error::Locked(message) if message.contains("did not answer")));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

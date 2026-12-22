@@ -1,6 +1,6 @@
 use crate::{
     database,
-    keys::KeyFile,
+    keys::{EnrolledKey, KeyFile},
     lifecycle::ServiceOptions,
     vault::{KeySource, Presence, Vault},
 };
@@ -21,6 +21,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -40,7 +41,7 @@ pub(crate) fn reply(result: Result<Value>) -> WireResponse {
             code: error.code().into(),
             exit_code: error.exit_code(),
             message: error.to_string(),
-            details: Value::Null,
+            details: error.details(),
         },
     }
 }
@@ -50,6 +51,43 @@ pub(crate) fn check_uid(uid: u32) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Usage("caller UID is not the service UID".into()))
+    }
+}
+
+const UNLOCK_LIMIT: Duration = Duration::from_secs(30);
+const REDACTION_MARKERS: [&str; 3] = ["[redacted]", "[hidden]", "[masked]"];
+
+// The same mutex serializes closing with admission, so a worker cannot
+// sneak in after the lifecycle loop has observed zero outstanding calls.
+#[derive(Default)]
+struct BlockingWork {
+    inner: Mutex<BlockingState>,
+}
+#[derive(Default)]
+struct BlockingState {
+    closed: bool,
+    running: usize,
+}
+struct BlockingGuard(Arc<BlockingWork>);
+impl Drop for BlockingGuard {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().running -= 1;
+    }
+}
+impl BlockingWork {
+    fn start(self: &Arc<Self>) -> Result<BlockingGuard> {
+        let mut state = self.inner.lock().unwrap();
+        if state.closed {
+            return Err(locked());
+        }
+        state.running += 1;
+        Ok(BlockingGuard(self.clone()))
+    }
+    fn close(&self) {
+        self.inner.lock().unwrap().closed = true;
+    }
+    fn count(&self) -> usize {
+        self.inner.lock().unwrap().running
     }
 }
 
@@ -71,6 +109,13 @@ pub(crate) struct State {
     pub unlocked: AtomicBool,
     pub last_request: Mutex<tokio::time::Instant>,
     secrets: Mutex<Vec<SecretString>>,
+    status: Mutex<Result<Value>>,
+    blocking: Arc<BlockingWork>,
+    pub(crate) unlock_timeout: Duration,
+    #[cfg(test)]
+    pub before_read: Option<Arc<dyn Fn(std::sync::Weak<Store>) + Send + Sync>>,
+    #[cfg(test)]
+    pub before_admin: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub executor: Option<TestExecutor>,
 }
@@ -89,11 +134,19 @@ impl State {
             unlocked: AtomicBool::new(false),
             last_request: Mutex::new(tokio::time::Instant::now()),
             secrets: Mutex::new(Vec::new()),
+            status: Mutex::new(Ok(Value::Null)),
+            blocking: Arc::new(BlockingWork::default()),
+            unlock_timeout: UNLOCK_LIMIT,
+            #[cfg(test)]
+            before_read: None,
+            #[cfg(test)]
+            before_admin: None,
             #[cfg(test)]
             executor: None,
         }
     }
     pub fn close(&self) {
+        self.blocking.close();
         self.closing.send_replace(true);
     }
     fn fail(&self) {
@@ -107,60 +160,137 @@ impl State {
             Ok(())
         }
     }
-    fn unlock<'a>(&self, session: &'a mut Option<Session>) -> Result<&'a mut Session> {
+    fn check_hold(&self) -> Result<()> {
         self.check()?;
         if self.options.hold_file.exists() {
             return Err(Error::Locked("service held; run netman unlock".into()));
         }
-        if session.is_none() {
-            let mut vault = Vault::unlock(&self.options.paths, self.source.as_ref())?;
-            self.check()?;
-            let store = match database::open(&mut vault, &self.options.db) {
-                Ok(store) => Arc::new(store),
-                Err(error) => {
-                    self.fail();
-                    return Err(error);
-                }
-            };
-            self.check()?;
-            *self.presence.lock().unwrap() = Some(vault.presence());
-            *session = Some(Session {
-                vault,
-                store,
-                engines: HashMap::new(),
-                gates: HashMap::new(),
-            });
-            self.capture_secrets(&session.as_ref().unwrap().vault);
-            self.unlocked.store(true, Ordering::SeqCst);
-        }
-        Ok(session.as_mut().unwrap())
+        Ok(())
     }
-    fn admin(&self, admin: Admin) -> Result<Value> {
+
+    pub(crate) fn blocking_count(&self) -> usize {
+        self.blocking.count()
+    }
+
+    pub(crate) fn clear(&self) {
+        // The lifecycle only calls this after all blocking workers and
+        // connection tasks have ended.
+        drop(self.session.lock().unwrap().take());
+        self.secrets.lock().unwrap().clear();
+        drop(self.presence.lock().unwrap().take());
+        self.unlocked.store(false, Ordering::SeqCst);
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        action: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let guard = self.blocking.start()?;
+        tokio::task::spawn_blocking(move || {
+            if guard.0.inner.lock().unwrap().closed {
+                return Err(locked());
+            }
+            let _guard = guard;
+            action()
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    // Called with the session gate held. The decryption worker owns no
+    // service state and its result is installed only by this waiting request.
+    async fn ensure_unlocked(self: &Arc<Self>) -> Result<()> {
+        self.check_hold()?;
+        if self.unlocked.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let guard = self.blocking.start()?;
+        let source = self.source.clone();
+        let paths = self.options.paths.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let deadline = tokio::time::Instant::now() + self.unlock_timeout;
+        std::thread::Builder::new()
+            .spawn(move || {
+                if guard.0.inner.lock().unwrap().closed {
+                    return;
+                }
+                let _guard = guard;
+                let result = Vault::unlock(&paths, source.as_ref());
+                let _ = sender.send((tokio::time::Instant::now(), result));
+            })
+            .map_err(crate::keys::storage)?;
+        let mut closing = self.closing.subscribe();
+        let vault = tokio::select! {
+            biased;
+            _ = closing.wait_for(|value| *value) => return Err(locked()),
+            result = tokio::time::timeout_at(deadline, receiver) => match result {
+                Ok(Ok((finished, result))) if finished < deadline => result?,
+                Ok(Err(_)) => return Err(Error::Storage("unlock worker failed".into())),
+                Ok(Ok(_)) | Err(_) => {
+                    self.close();
+                    return Err(Error::Locked("YubiKey did not answer; restarting service".into()));
+                }
+            }
+        };
+        let state = self.clone();
+        self.blocking(move || state.install_vault(vault)).await
+    }
+
+    fn install_vault(&self, mut vault: Vault) -> Result<()> {
         self.check()?;
-        let mut guard = self.session.lock().unwrap();
+        let store = match database::open(&mut vault, &self.options.db) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                self.fail();
+                return Err(error);
+            }
+        };
         self.check()?;
-        if matches!(admin, Admin::Status) {
-            let keys = KeyFile::load(&self.options.paths.keys)?;
+        *self.presence.lock().unwrap() = Some(vault.presence());
+        self.capture_secrets(&vault);
+        let mut session = self.session.lock().unwrap();
+        *session = Some(Session {
+            vault,
+            store,
+            engines: HashMap::new(),
+            gates: HashMap::new(),
+        });
+        self.refresh_status(session.as_ref().map(|s| &s.vault));
+        self.unlocked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn refresh_status(&self, vault: Option<&Vault>) {
+        let status = KeyFile::load(&self.options.paths.keys).map(|keys| {
             let mut warnings = Vec::new();
             let mut enrolled = keys.keys.len();
-            if let Some(session) = guard.as_ref() {
-                enrolled = enrolled.saturating_sub(session.vault.ignored_keys().len());
-                warnings.extend(
-                    session
-                        .vault
-                        .ignored_keys()
-                        .iter()
-                        .map(|key| format!("ignored key: {}", key.label)),
-                );
+            if let Some(vault) = vault {
+                enrolled = enrolled.saturating_sub(vault.ignored_keys().len());
+                warnings.extend(vault.ignored_keys().iter().map(|key| format!("ignored key: {}", key.label)));
             }
-            if enrolled == 1 {
-                warnings.push("only one enrolled key".into());
-            }
-            return Ok(
-                json!({"unlocked":guard.is_some(), "key":guard.as_ref().map(|s| &s.vault.unlocked_by().label), "enrolled_keys":enrolled, "warnings":warnings}),
-            );
+            if enrolled == 1 { warnings.push("only one enrolled key".into()); }
+            json!({"unlocked":vault.is_some(), "key":vault.map(|v| &v.unlocked_by().label), "enrolled_keys":enrolled, "warnings":warnings})
+        });
+        *self.status.lock().unwrap() = status;
+    }
+
+    fn status(&self) -> Result<Value> {
+        match &*self.status.lock().unwrap() {
+            Ok(value) => Ok(value.clone()),
+            Err(Error::Storage(message)) => Err(Error::Storage(message.clone())),
+            Err(error) => Err(Error::Config(error.to_string())),
         }
-        let s = self.unlock(&mut guard)?;
+    }
+
+    fn admin(&self, admin: Admin, added: Option<EnrolledKey>) -> Result<Value> {
+        self.check_hold()?;
+        let mut guard = self.session.lock().unwrap();
+        self.check()?;
+        let s = guard.as_mut().ok_or_else(locked)?;
+        #[cfg(test)]
+        if let Some(before_admin) = &self.before_admin {
+            before_admin();
+        }
         let value = match admin {
             Admin::ConfigShow => return Ok(json!(s.vault.config_text())),
             Admin::SecretList => return Ok(json!(s.vault.secret_names())),
@@ -178,13 +308,7 @@ impl State {
                 s.vault.set_secret(&name, SecretString::from(value))
             }
             Admin::SecretRemove { name } => s.vault.remove_secret(&name),
-            Admin::KeyAdd {
-                serial,
-                slot,
-                label,
-            } => s
-                .vault
-                .add_key(self.source.read_slot(serial, slot, &label)?),
+            Admin::KeyAdd { .. } => s.vault.add_key(added.expect("prepared enrollment")),
             Admin::KeyRemove { serial } => {
                 let in_use = serial == s.vault.unlocked_by().serial;
                 let result = database::remove_key(&mut s.vault, &s.store, serial);
@@ -194,6 +318,7 @@ impl State {
                     self.close();
                 }
                 result?;
+                self.refresh_status(Some(&s.vault));
                 return Ok(
                     json!({"message":"Old backups that this key could open remain readable. If the YubiKey was lost, replace the controller's API key."}),
                 );
@@ -206,13 +331,15 @@ impl State {
             return Err(error);
         }
         self.capture_secrets(&s.vault);
+        self.refresh_status(Some(&s.vault));
         s.engines.clear();
         value?;
         Ok(Value::Null)
     }
     fn engine(&self, controller: Option<&str>) -> Result<Execution> {
         let mut guard = self.session.lock().unwrap();
-        let session = self.unlock(&mut guard)?;
+        self.check_hold()?;
+        let session = guard.as_mut().ok_or_else(locked)?;
         let (name, config) = session.vault.config().controller(controller)?;
         let gate = session.gates.entry(name.into()).or_default().clone();
         if let Some(engine) = session.engines.get(name) {
@@ -292,7 +419,7 @@ impl Drop for Active<'_> {
 }
 
 async fn execute(
-    state: &State,
+    state: &Arc<State>,
     execution: Execution,
     op: &'static Operation,
     request: Request,
@@ -303,16 +430,27 @@ async fn execute(
     {
         return executor(execution.store, request).await;
     }
-    let _ = state;
     let engine = execution.engine;
     if matches!(
         op.verb,
         catalog::Verb::ChangeList | catalog::Verb::ChangeShow
     ) {
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || runtime.block_on(engine.execute(op, request)))
+        #[cfg(test)]
+        let before_read = state.before_read.clone();
+        #[cfg(test)]
+        let store = Arc::downgrade(&execution.store);
+        let worker = state.clone();
+        state
+            .blocking(move || {
+                #[cfg(test)]
+                if let Some(before_read) = before_read {
+                    before_read(store);
+                }
+                worker.check()?;
+                runtime.block_on(engine.execute(op, request))
+            })
             .await
-            .map_err(join_error)?
     } else {
         engine.execute(op, request).await
     }
@@ -332,13 +470,15 @@ async fn with_session<T: Send + 'static>(
         _ = closing.wait_for(|value| *value) => return Err(locked()),
         gate = state.session_gate.clone().lock_owned() => gate,
     };
-    tokio::task::spawn_blocking(move || {
-        let _gate = gate;
-        state.check()?;
-        action(&state)
-    })
-    .await
-    .map_err(join_error)?
+    state.ensure_unlocked().await?;
+    let worker = state.clone();
+    state
+        .blocking(move || {
+            let _gate = gate;
+            worker.check()?;
+            action(&worker)
+        })
+        .await
 }
 
 async fn dispatch(
@@ -353,7 +493,28 @@ async fn dispatch(
             state.close();
             Ok(json!({"stopped":true}))
         }
-        Body::Admin(admin) => with_session(state, move |state| state.admin(admin)).await,
+        Body::Admin(Admin::Status) => state.status(),
+        Body::Admin(admin) => {
+            validate_admin(&admin)?;
+            state.check_hold()?;
+            let added = if let Admin::KeyAdd {
+                serial,
+                slot,
+                label,
+            } = &admin
+            {
+                let (serial, slot, label) = (*serial, *slot, label.clone());
+                let source = state.source.clone();
+                Some(
+                    state
+                        .blocking(move || source.read_slot(serial, slot, &label))
+                        .await?,
+                )
+            } else {
+                None
+            };
+            with_session(state, move |state| state.admin(admin, added)).await
+        }
         Body::Execute {
             tool,
             inputs,
@@ -459,15 +620,7 @@ pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
                 let result = dispatch(state.clone(), req, origin, &mut secrets).await;
                 secrets.extend(state.secrets());
                 let mut response = reply(result);
-                match &mut response {
-                    WireResponse::Ok(value) => redact(value, &secrets),
-                    WireResponse::Err {
-                        message, details, ..
-                    } => {
-                        redact_text(message, &secrets);
-                        redact(details, &secrets);
-                    }
-                }
+                redact_response(&mut response, &secrets);
                 let closing = *state.closing.borrow();
                 if closing && active.is_some() {
                     // Stop and key removal must send their reply before the
@@ -536,6 +689,38 @@ fn decode(bytes: &[u8]) -> Result<WireRequest> {
     serde_json::from_slice(bytes).map_err(|_| Error::Usage("invalid request JSON".into()))
 }
 
+fn validate_admin(admin: &Admin) -> Result<()> {
+    match admin {
+        Admin::SecretSet { value, .. }
+            if value.chars().count() < 6 || value == REDACTION_MARKERS[0] =>
+        {
+            Err(Error::Usage(
+                "secret must be at least six characters and cannot be the redaction marker".into(),
+            ))
+        }
+        Admin::ConfigSet { text }
+            if REDACTION_MARKERS.iter().any(|marker| text.contains(marker)) =>
+        {
+            Err(Error::Usage(
+                "configuration contains a redaction marker".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn redact_response(response: &mut WireResponse, secrets: &[SecretString]) {
+    match response {
+        WireResponse::Ok(value) => redact(value, secrets),
+        WireResponse::Err {
+            message, details, ..
+        } => {
+            redact_text(message, secrets);
+            redact(details, secrets);
+        }
+    }
+}
+
 fn redact(value: &mut Value, secrets: &[SecretString]) {
     match value {
         Value::String(text) => redact_text(text, secrets),
@@ -556,10 +741,74 @@ fn redact(value: &mut Value, secrets: &[SecretString]) {
 }
 
 fn redact_text(text: &mut String, secrets: &[SecretString]) {
-    for secret in secrets {
-        let secret = secret.expose_secret();
-        if !secret.is_empty() {
-            *text = text.replace(secret, "[redacted]");
+    let secrets: Vec<_> = secrets
+        .iter()
+        .map(ExposeSecret::expose_secret)
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    if secrets.is_empty() {
+        return;
+    }
+    let marker = REDACTION_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| !secrets.iter().any(|secret| marker.contains(secret)));
+    // If the usual markers are themselves secrets, use a single unused
+    // character. It cannot match any nonempty secret or join two matches.
+    let fallback = char::from_u32(0x2588)
+        .into_iter()
+        .chain((0xe000..=0xf8ff).filter_map(char::from_u32))
+        .find(|ch| !secrets.iter().any(|secret| secret.contains(*ch)));
+    let mut output = String::with_capacity(text.len());
+    let mut remaining = text.as_str();
+    while !remaining.is_empty() {
+        if let Some(secret) = secrets
+            .iter()
+            .filter(|secret| remaining.starts_with(**secret))
+            .max_by_key(|secret| secret.len())
+        {
+            if let Some(marker) = marker {
+                output.push_str(marker);
+            } else if let Some(ch) = fallback {
+                output.push(ch);
+            }
+            remaining = &remaining[secret.len()..];
+        } else {
+            let ch = remaining.chars().next().expect("nonempty text");
+            output.push(ch);
+            remaining = &remaining[ch.len_utf8()..];
         }
+    }
+    *text = output;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_prefers_longest_and_does_not_rescan_marker() {
+        let secrets = ["secret", "secret-long"].map(SecretString::from);
+        let mut text = "secret-long secret".to_owned();
+        redact_text(&mut text, &secrets);
+        assert_eq!(text, "[redacted] [redacted]");
+        let secrets = ["redacted", "secret-long"].map(SecretString::from);
+        let mut text = "secret-long redacted".to_owned();
+        redact_text(&mut text, &secrets);
+        assert!(!text.contains("redacted"));
+        assert!(!text.contains("secret-long"));
+    }
+
+    #[test]
+    fn error_details_are_redacted() {
+        let secret = ["test", "value"].join("-");
+        let mut response = reply(Err(Error::Refused {
+            reasons: vec![secret.clone()],
+        }));
+        redact_response(&mut response, &[SecretString::from(secret.clone())]);
+        assert!(
+            matches!(&response, WireResponse::Err { details, .. } if details == &json!({"reasons":["[redacted]"]}))
+        );
+        assert!(!serde_json::to_string(&response).unwrap().contains(&secret));
     }
 }

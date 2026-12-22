@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,23 @@ pub enum Error {
 }
 impl Error {
     #[must_use]
+    pub fn details(&self) -> Value {
+        match self {
+            Self::Ambiguous { matches, .. } => {
+                json!({"matches":matches.iter().map(|(id,name)| json!({"id":id,"name":name})).collect::<Vec<_>>()})
+            }
+            Self::Conflict { fields } => json!({"fields":fields}),
+            Self::OutcomeUnknown { change_id } => json!({"change_id":change_id}),
+            Self::Refused { reasons } => json!({"reasons":reasons}),
+            Self::Unsupported { vendor, operation } => {
+                json!({"vendor":vendor,"operation":operation})
+            }
+            Self::LockTimeout { controller } => json!({"controller":controller}),
+            _ => Value::Null,
+        }
+    }
+
+    #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) | Self::Ambiguous { .. } => 2,
@@ -75,3 +93,67 @@ impl Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn structured_details() {
+        for (error, details) in [
+            (
+                Error::Ambiguous {
+                    name: "alias".into(),
+                    matches: vec![("id-1".into(), "name-1".into())],
+                },
+                json!({"matches":[{"id":"id-1","name":"name-1"}]}),
+            ),
+            (
+                Error::Conflict {
+                    fields: vec!["field".into()],
+                },
+                json!({"fields":["field"]}),
+            ),
+            (
+                Error::OutcomeUnknown {
+                    change_id: "c1".into(),
+                },
+                json!({"change_id":"c1"}),
+            ),
+            (
+                Error::Refused {
+                    reasons: vec!["reason".into()],
+                },
+                json!({"reasons":["reason"]}),
+            ),
+            (
+                Error::Unsupported {
+                    vendor: "vendor".into(),
+                    operation: "operation".into(),
+                },
+                json!({"vendor":"vendor","operation":"operation"}),
+            ),
+            (
+                Error::LockTimeout {
+                    controller: "lab".into(),
+                },
+                json!({"controller":"lab"}),
+            ),
+            (Error::Usage("usage".into()), json!(null)),
+            (Error::Config("config".into()), json!(null)),
+            (Error::NotFound("missing".into()), json!(null)),
+            (Error::Storage("storage".into()), json!(null)),
+            (Error::Locked("locked".into()), json!(null)),
+            (
+                Error::Vendor(VendorError {
+                    message: "vendor".into(),
+                    delivery: Delivery::NotSent,
+                }),
+                json!(null),
+            ),
+        ] {
+            assert_eq!(error.details(), details);
+        }
+    }
+}

@@ -507,7 +507,20 @@ async fn connection_limit_refuses_excess_clients() {
     .unwrap();
     assert!(error(serde_json::from_str(&response).unwrap(), "usage").contains("too many"));
     drop(clients);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match f.admin(Admin::Status).await {
+                WireResponse::Ok(_) => break,
+                WireResponse::Err { code, message, .. } => {
+                    assert_eq!(code, "usage");
+                    assert!(message.contains("too many"));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
     ok(f.admin(Admin::Stop).await);
     done(task).await;
 }
@@ -570,6 +583,49 @@ async fn existing_data_override_directory_mode_is_preserved() {
     assert_eq!(
         parent.metadata().unwrap().permissions().mode() & 0o777,
         0o755
+    );
+    ok(f.admin(Admin::Stop).await);
+    done(task).await;
+}
+
+#[tokio::test]
+async fn invalid_admin_values_are_refused() {
+    let f = Fixture::new();
+    let task = f.start();
+    for value in ["short", "[redacted]"] {
+        error(
+            f.admin(Admin::SecretSet {
+                name: "lab-key".into(),
+                value: value.into(),
+            })
+            .await,
+            "usage",
+        );
+    }
+    error(
+        f.admin(Admin::ConfigSet {
+            text: format!("{CONFIG}\n# [redacted]"),
+        })
+        .await,
+        "usage",
+    );
+    assert_eq!(ok(f.admin(Admin::ConfigShow).await), CONFIG);
+    ok(f.admin(Admin::Stop).await);
+    done(task).await;
+}
+
+#[tokio::test]
+async fn unknown_tool_is_a_usage_error() {
+    let f = Fixture::new();
+    let task = f.start();
+    error(
+        f.request(Body::Execute {
+            tool: "unknown".into(),
+            inputs: Settings::new(),
+            options: ChangeOptions::default(),
+        })
+        .await,
+        "usage",
     );
     ok(f.admin(Admin::Stop).await);
     done(task).await;
