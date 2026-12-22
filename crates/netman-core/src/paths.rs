@@ -63,7 +63,9 @@ pub fn socket_path(env: &Env) -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .map(|path| path.join("netman/netman.sock"))
-        .ok_or_else(|| Error::Config("XDG_RUNTIME_DIR must be an absolute path".into()))
+        .ok_or_else(|| {
+            Error::Config("set XDG_RUNTIME_DIR to an absolute path; run netman status".into())
+        })
 }
 /// Resolve the database path.
 /// # Errors

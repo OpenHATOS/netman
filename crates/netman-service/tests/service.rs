@@ -607,7 +607,7 @@ async fn invalid_admin_values_are_refused() {
             text: format!("{CONFIG}\n# [redacted]"),
         })
         .await,
-        "usage",
+        "config",
     );
     assert_eq!(ok(f.admin(Admin::ConfigShow).await), CONFIG);
     ok(f.admin(Admin::Stop).await);

@@ -138,7 +138,7 @@ impl Fixture {
         let listener = listener(&self.socket()).unwrap();
         tokio::spawn(run(listener, self.source.clone(), self.options.clone()))
     }
-    fn cmd(&self) -> std::process::Command {
+    fn default_cmd(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_netman"));
         for key in [
             "HOME",
@@ -148,6 +148,10 @@ impl Fixture {
         ] {
             cmd.env(key, self.dir.path());
         }
+        cmd
+    }
+    fn cmd(&self) -> std::process::Command {
+        let mut cmd = self.default_cmd();
         cmd.arg("--socket").arg(self.socket());
         cmd
     }
@@ -193,7 +197,7 @@ async fn mock_fixture() -> (Fixture, wiremock::MockServer, JoinHandle<Result<()>
     };
     let mock = MockServer::start().await;
     Mock::given(method("GET")).and(path("/proxy/network/api/s/default/rest/networkconf"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"meta":{"rc":"ok"},"data":[{"_id":"one","name":"lab-net","purpose":"corporate","vlan":42},{"_id":"two","name":"duplicate","purpose":"corporate"},{"_id":"three","name":"duplicate","purpose":"corporate"}]}))).mount(&mock).await;
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"meta":{"rc":"ok"},"data":[{"_id":"one","name":"lab-net","purpose":"corporate","vlan":42,"unwanted":"omit-me","ip_subnet":"10.4.0.1/24","enabled":true,"nested":{"x":1}},{"_id":"two","name":"duplicate","purpose":"corporate"},{"_id":"three","name":"duplicate","purpose":"corporate"}]}))).mount(&mock).await;
     let f = Fixture::new();
     let task = f.start();
     assert!(matches!(
@@ -226,6 +230,10 @@ async fn lists_networks_as_table_and_json() {
             && stdout(&o).to_lowercase().contains("vlan")
             && stdout(&o).to_lowercase().contains("name")
     );
+    let text = stdout(&o);
+    assert!(!text.contains('\t') && !text.contains("unwanted") && !text.contains("nested"));
+    assert!(text.contains("ip_subnet") && text.contains("purpose"));
+    assert!(text.lines().next().unwrap().contains("id  "));
 }
 #[tokio::test]
 async fn not_found_exits_1_with_empty_stdout() {
@@ -304,33 +312,54 @@ fn help_covers_every_operation() {
 }
 #[tokio::test]
 async fn config_check_reports_version_and_site() {
-    use wiremock::{Mock, ResponseTemplate, matchers::path};
     let (f, mock, _task) = mock_fixture().await;
-    for (endpoint, body) in [
-        ("info", serde_json::json!({"applicationVersion":"11.1.61"})),
-        (
-            "sites",
-            serde_json::json!({"data":[{"id":"site-1","internalReference":"default"}],"totalCount":1}),
-        ),
-    ] {
-        Mock::given(path(format!("/proxy/network/integration/v1/{endpoint}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&mock)
-            .await;
-    }
+    mount_info(&mock, "11.1.61", "default").await;
     let o = f.cli(&["config", "check"]).await;
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("11.1.61") && stdout(&o).contains("site-1"));
 }
+async fn mount_info(mock: &wiremock::MockServer, version: &str, site: &str) {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    for (endpoint, body) in [
+        ("info", serde_json::json!({"applicationVersion":version})),
+        (
+            "sites",
+            serde_json::json!({"data":[{"id":"site-1","internalReference":site}],"totalCount":1}),
+        ),
+    ] {
+        Mock::given(path(format!("/proxy/network/integration/v1/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(mock)
+            .await;
+    }
+}
+
 async fn edit(valid: bool) {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    let _task = f.start();
+    let (f, first, _task) = mock_fixture().await;
+    let second = wiremock::MockServer::start().await;
+    mount_info(&first, "11.1.61", "default").await;
+    mount_info(&second, "11.1.62", "branch").await;
+    let before = f.cli(&["config", "check"]).await;
+    assert!(stdout(&before).contains("11.1.61"));
+    let original = CONFIG.replace("http://127.0.0.1:9", &first.uri());
     let editor = f.dir.path().join("editor");
     let script = if valid {
         "#!/bin/sh\nprintf '\\nsite = \"branch\"\\n' >> \"$1\"\n"
     } else {
         "#!/bin/sh\nprintf '\\ninvalid!!!\\n' >> \"$1\"\n"
+    };
+    let script = if valid {
+        script.replace(
+            "printf",
+            &format!(
+                "sed -i 's|{}|{}|' \"$1\"\nprintf",
+                first.uri(),
+                second.uri()
+            ),
+        )
+    } else {
+        script.to_owned()
     };
     let script = script.replace(
         "#!/bin/sh\n",
@@ -342,6 +371,9 @@ async fn edit(valid: bool) {
     cmd.args(["config", "edit"])
         .env("EDITOR", &editor)
         .env_remove("VISUAL");
+    if !valid {
+        cmd.arg("--json");
+    }
     let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
         .await
         .unwrap();
@@ -357,8 +389,15 @@ async fn edit(valid: bool) {
     };
     if valid {
         assert!(v.as_str().unwrap().contains("branch"));
+        let after = f.cli(&["config", "check"]).await;
+        assert!(after.status.success(), "{}", stderr(&after));
+        assert!(stdout(&after).contains("11.1.62"));
+        assert_eq!(second.received_requests().await.unwrap().len(), 2);
     } else {
-        assert_eq!(v, CONFIG);
+        assert_eq!(v, original);
+        let error: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "config");
+        assert_eq!(error["error"]["details"]["config_rejected"], true);
         assert!(!stderr(&o).contains("editor failed"));
     }
 }
@@ -373,11 +412,10 @@ async fn config_edit_rejects_an_invalid_edit() {
 #[tokio::test]
 async fn secret_set_reads_stdin_or_env_and_never_echoes() {
     use std::{io::Write, process::Stdio};
-    let f = Fixture::new();
-    let _task = f.start();
+    let (f, mock, _task) = mock_fixture().await;
     let value = ["invented", "secret"].join("-");
     let mut cmd = f.cmd();
-    cmd.args(["secret", "set", "stdin-name"])
+    cmd.args(["secret", "set", "lab-key"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -391,6 +429,13 @@ async fn secret_set_reads_stdin_or_env_and_never_echoes() {
     .unwrap();
     assert!(o.status.success());
     assert!(!stdout(&o).contains(&value) && !stderr(&o).contains(&value));
+    let o = f.cli(&["networks", "list"]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        requests.last().unwrap().headers.get("X-API-KEY").unwrap(),
+        value.as_str()
+    );
     let mut cmd = f.cmd();
     cmd.args(["secret", "set", "env-name", "--from-env", "EXAMPLE_VALUE"])
         .env("EXAMPLE_VALUE", &value);
@@ -400,7 +445,7 @@ async fn secret_set_reads_stdin_or_env_and_never_echoes() {
     assert!(o.status.success());
     assert!(!stdout(&o).contains(&value) && !stderr(&o).contains(&value));
     let o = f.cli(&["secret", "list"]).await;
-    assert!(stdout(&o).contains("stdin-name") && stdout(&o).contains("env-name"));
+    assert!(stdout(&o).contains("lab-key") && stdout(&o).contains("env-name"));
 }
 #[tokio::test]
 async fn closed_pipe_is_quiet() {
@@ -512,12 +557,12 @@ async fn terminal_control_sequences_are_removed_from_text() {
     let worker = tokio::spawn(async move {
         for reply in [
             WireResponse::Ok(
-                serde_json::json!({"items":[{"id":"test","name":"\x1b[31mlab\x1b[0m\nname"}]}),
+                serde_json::json!({"items":[{"id":"test","name":"\x1b[31mlab\x1b[0m\n\u{202e}\u{200b}name\u{feff}"}]}),
             ),
             WireResponse::Err {
                 code: "ambiguous".into(),
                 exit_code: 2,
-                message: "bad\x1b[31mname".into(),
+                message: "bad\x1b[31m\u{200f}name".into(),
                 details: serde_json::json!({"id":"\x1b[31mtest"}),
             },
         ] {
@@ -557,7 +602,7 @@ async fn config_edit_without_editor_and_failed_editor_clean_up() {
         let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
             .await
             .unwrap();
-        assert!(!o.status.success());
+        assert_eq!(o.status.code(), Some(1));
         let runtime = f.dir.path().join("netman");
         assert!(!runtime.exists() || std::fs::read_dir(runtime).unwrap().next().is_none());
     }
@@ -565,4 +610,432 @@ async fn config_edit_without_editor_and_failed_editor_clean_up() {
         panic!("config show failed")
     };
     assert_eq!(value, CONFIG);
+}
+
+#[tokio::test]
+async fn missing_editor_and_environment_exit_one() {
+    let f = Fixture::new();
+    let _task = f.start();
+    for editor in [None, Some("/no/such/editor")] {
+        let mut cmd = f.cmd();
+        cmd.args(["config", "edit"]).env_remove("EDITOR");
+        if let Some(editor) = editor {
+            cmd.env("EDITOR", editor);
+        }
+        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains(if editor.is_some() {
+            "cannot start editor"
+        } else {
+            "set EDITOR"
+        }));
+    }
+    let mut cmd = f.cmd();
+    cmd.args(["secret", "set", "name", "--from-env", "UNSET_EXAMPLE"])
+        .env_remove("UNSET_EXAMPLE");
+    let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[tokio::test]
+async fn default_socket_and_missing_runtime() {
+    let f = Fixture::new();
+    for unset in [false, true] {
+        let mut cmd = f.default_cmd();
+        cmd.args(["networks", "list"]);
+        if unset {
+            cmd.env_remove("XDG_RUNTIME_DIR");
+        }
+        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("netman status"));
+        if unset {
+            assert!(stderr(&o).contains("XDG_RUNTIME_DIR"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_and_held_messages_are_reason_specific() {
+    let f = Fixture::new();
+    f.source.plugged.store(false, Ordering::SeqCst);
+    let _task = f.start();
+    let o = f.cli(&["config", "show", "--json"]).await;
+    assert!(stderr(&o).contains("plug in an enrolled"));
+    std::fs::write(&f.options.hold_file, "").unwrap();
+    let o = f.cli(&["config", "show"]).await;
+    assert_eq!(o.status.code(), Some(7));
+    assert!(stderr(&o).contains("netman unlock"));
+    assert!(!stderr(&o).contains("plug in"));
+}
+
+#[tokio::test]
+async fn interrupted_editor_removes_its_file_and_stale_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let _task = f.start();
+    let runtime = f.dir.path().join("netman");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::create_dir(runtime.join("netman-edit-stale")).unwrap();
+    std::fs::create_dir(runtime.join("unrelated")).unwrap();
+    let editor = f.dir.path().join("editor");
+    let marker = f.dir.path().join("started");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$MARKER\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for signal in ["INT", "TERM", "HUP"] {
+        let _ = std::fs::remove_file(&marker);
+        let mut cmd = f.cmd();
+        cmd.args(["config", "edit"])
+            .env("EDITOR", &editor)
+            .env("MARKER", &marker);
+        let mut child = cmd.spawn().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let path = std::fs::read_to_string(&marker).unwrap();
+        assert!(std::path::Path::new(&path).exists());
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-s", signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+            .await
+            .unwrap();
+        assert!(!status.success());
+        assert!(!std::path::Path::new(&path).exists());
+        assert!(!runtime.join("netman-edit-stale").exists());
+        assert!(runtime.join("unrelated").exists());
+    }
+}
+
+#[tokio::test]
+async fn settings_arguments_are_parsed_and_sent() {
+    use std::{io::Write, process::Stdio};
+    let f = Fixture::new();
+    let listener = listener(&f.socket()).unwrap();
+    let worker = tokio::spawn(async move {
+        for expected in [
+            serde_json::json!({"number":3,"text":"plain","equals":"a=b","nested":{"x":true}}),
+            serde_json::json!({"file":false}),
+            serde_json::json!({"stdin":[1,2]}),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: WireRequest = serde_json::from_str(&line).unwrap();
+            let Body::Execute { inputs, .. } = request.body else {
+                panic!("expected execute")
+            };
+            assert_eq!(inputs["settings"], expected);
+            reader
+                .get_mut()
+                .write_all(b"{\"Ok\":null}\n")
+                .await
+                .unwrap();
+        }
+    });
+    let o = f
+        .cli(&[
+            "networks",
+            "create",
+            "--name",
+            "test",
+            "--set",
+            "number=3",
+            "--set",
+            "text=plain",
+            "--set",
+            "equals=a=b",
+            "--set",
+            "nested={\"x\":true}",
+        ])
+        .await;
+    assert!(o.status.success());
+    let file = f.dir.path().join("settings.json");
+    std::fs::write(&file, r#"{"file":false}"#).unwrap();
+    let o = f
+        .cli(&[
+            "networks",
+            "create",
+            "--name",
+            "test",
+            "--json-settings",
+            file.to_str().unwrap(),
+        ])
+        .await;
+    assert!(o.status.success());
+    let mut cmd = f.cmd();
+    cmd.args([
+        "networks",
+        "create",
+        "--name",
+        "test",
+        "--json-settings",
+        "-",
+    ])
+    .stdin(Stdio::piped());
+    let o = tokio::task::spawn_blocking(move || {
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"stdin":[1,2]}"#)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(o.status.success());
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn key_add_list_remove_and_secret_remove() {
+    let f = Fixture::new();
+    let _task = f.start();
+    let o = f
+        .cli(&[
+            "key", "add", "--serial", "2", "--slot", "1", "--label", "second",
+        ])
+        .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = f.cli(&["key", "list", "--json"]).await;
+    let keys: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(keys.as_array().unwrap().len(), 2);
+    assert!(
+        keys.as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key["label"] == "second")
+    );
+    let o = f.cli(&["key", "remove", "2"]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = f.cli(&["key", "list", "--json"]).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&o.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let o = f.cli(&["secret", "remove", "lab-key"]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = f.cli(&["secret", "list", "--json"]).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap(),
+        serde_json::json!([])
+    );
+}
+
+// The subprocess creates its own session, then opens the slave PTY as its
+// controlling terminal before replacing itself with the CLI.
+#[test]
+fn pty_child() {
+    use std::os::unix::process::CommandExt;
+    let Some(path) = std::env::var_os("NETMAN_TEST_PTY") else {
+        return;
+    };
+    rustix::process::setsid().unwrap();
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_netman"));
+    command
+        .arg("--socket")
+        .arg(std::env::var_os("NETMAN_TEST_SOCKET").unwrap());
+    if std::env::var_os("NETMAN_TEST_EDIT").is_some() {
+        command
+            .args(["config", "edit", "--json"])
+            .env("EDITOR", "/bin/true");
+    } else {
+        command.args(["secret", "set", "pty-name"]);
+    }
+    let error = command
+        .stdin(tty.try_clone().unwrap())
+        .stdout(tty.try_clone().unwrap())
+        .stderr(tty)
+        .exec();
+    panic!("PTY child failed: {error}");
+}
+
+async fn run_pty(
+    f: &Fixture,
+    edit: bool,
+    prompt: &'static str,
+    input: String,
+) -> (std::process::ExitStatus, String, bool) {
+    use rustix::{
+        fs::{OFlags, fcntl_setfl},
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+        termios::{LocalModes, tcgetattr},
+    };
+    use std::{
+        io::{ErrorKind, Write},
+        os::unix::ffi::OsStrExt,
+        os::unix::fs::OpenOptionsExt,
+    };
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        cmd.env(key, f.dir.path());
+    }
+    cmd.env("NETMAN_TEST_SOCKET", f.socket())
+        .args(["--exact", "pty_child"])
+        .env_remove("NETMAN_TEST_EDIT");
+    if edit {
+        cmd.env("NETMAN_TEST_EDIT", "1");
+    }
+    tokio::task::spawn_blocking(move || {
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(name.to_bytes());
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlags::NOCTTY.bits().cast_signed())
+            .open(name)
+            .unwrap();
+        fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
+        let mut master = std::fs::File::from(master);
+        cmd.env("NETMAN_TEST_PTY", name);
+        let mut child = cmd.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let mut transcript = Vec::new();
+        let mut sent = false;
+        loop {
+            let mut buffer = [0; 1024];
+            match master.read(&mut buffer) {
+                Ok(count) => transcript.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("PTY read failed: {error}"),
+            }
+            if !sent
+                && String::from_utf8_lossy(&transcript).contains(prompt)
+                && (edit
+                    || !tcgetattr(&slave)
+                        .unwrap()
+                        .local_modes
+                        .contains(LocalModes::ECHO))
+            {
+                writeln!(master, "{input}").unwrap();
+                sent = true;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                // Drain the final bytes while the slave remains open.
+                while let Ok(count) = master.read(&mut buffer) {
+                    if count == 0 {
+                        break;
+                    }
+                    transcript.extend_from_slice(&buffer[..count]);
+                }
+                return (
+                    status,
+                    String::from_utf8_lossy(&transcript).into_owned(),
+                    sent,
+                );
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("PTY prompt did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn secret_terminal_prompt_does_not_echo() {
+    let f = Fixture::new();
+    let _task = f.start();
+    let value = ["invented", "terminal", "value"].join("-");
+    let (status, transcript, sent) = run_pty(&f, false, "Secret:", value.clone()).await;
+    assert!(status.success() && sent);
+    assert!(!transcript.contains(&value));
+    let o = f.cli(&["secret", "list"]).await;
+    assert!(stdout(&o).contains("pty-name"));
+}
+
+#[tokio::test]
+async fn interactive_json_edit_only_retries_rejected_config() {
+    let f = Fixture::new();
+    let listener = listener(&f.socket()).unwrap();
+    let cases = [
+        ("config", 1, true),
+        ("config", 1, false),
+        ("locked", 7, false),
+        ("storage", 1, false),
+    ];
+    let worker = tokio::spawn(async move {
+        for (code, exit_code, rejected) in cases {
+            for reply in [
+                WireResponse::Ok(serde_json::json!(CONFIG)),
+                WireResponse::Err {
+                    code: code.into(),
+                    exit_code,
+                    message: "fixture edit error".into(),
+                    details: if rejected {
+                        serde_json::json!({"config_rejected":true})
+                    } else {
+                        serde_json::Value::Null
+                    },
+                },
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut String::new()).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    for (code, exit, rejected) in cases {
+        let (status, transcript, sent) = run_pty(&f, true, "Edit again?", "n".into()).await;
+        assert_eq!(status.code(), Some(i32::from(exit)));
+        assert_eq!(sent, rejected);
+        assert_eq!(transcript.matches("fixture edit error").count(), 1);
+        let error: serde_json::Value = serde_json::from_str(
+            transcript
+                .lines()
+                .find(|line| line.starts_with("{\"error\":"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error["error"]["code"], code);
+    }
+    worker.await.unwrap();
 }

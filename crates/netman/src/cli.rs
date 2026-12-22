@@ -12,8 +12,8 @@ use netman_core::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, IsTerminal, Read, Write},
-    path::{Path, PathBuf},
+    io::{self, IsTerminal, Read},
+    path::PathBuf,
 };
 
 fn flag(name: &'static str) -> Arg {
@@ -200,7 +200,7 @@ fn execute(op: &Operation, m: &ArgMatches) -> Result<Body> {
 fn secret(m: &ArgMatches) -> Result<String> {
     let mut value = if let Some(name) = string(m, "from-env") {
         std::env::var(name)
-            .map_err(|_| Error::Usage("secret environment variable is unavailable".into()))?
+            .map_err(|_| Error::Config("secret environment variable is unavailable".into()))?
     } else if io::stdin().is_terminal() {
         return rpassword::prompt_password("Secret: ").map_err(|e| io_error(e).into());
     } else {
@@ -242,53 +242,6 @@ fn admin(path: &[&str], m: &ArgMatches) -> Result<Admin> {
 #[allow(clippy::needless_pass_by_value)] // Passed to map_err.
 fn io_error(_: io::Error) -> Error {
     Error::Storage("local file or terminal operation failed".into())
-}
-
-async fn edit(socket: &Path, mut req: WireRequest, runtime: &Path) -> Result<Value> {
-    let editor = std::env::var("EDITOR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| Error::Usage("set EDITOR before editing configuration".into()))?;
-    let editor_words =
-        shell_words::split(&editor).map_err(|_| Error::Usage("invalid EDITOR".into()))?;
-    let (program, args) = editor_words
-        .split_first()
-        .ok_or_else(|| Error::Usage("set EDITOR before editing configuration".into()))?;
-    let old = call(socket, &req).await?;
-    create_private_dir(runtime)?;
-    let dir = tempfile::tempdir_in(runtime).map_err(io_error)?;
-    create_private_dir(dir.path())?;
-    let file = dir.path().join("config.toml");
-    write_private_file(
-        &file,
-        old.as_str()
-            .ok_or_else(|| Error::Storage("invalid configuration response".into()))?,
-    )?;
-    loop {
-        if !std::process::Command::new(program)
-            .args(args)
-            .arg(&file)
-            .status()
-            .map_err(io_error)?
-            .success()
-        {
-            return Err(Error::Usage("editor failed".into()).into());
-        }
-        let text = fs::read_to_string(&file).map_err(io_error)?;
-        req.body = Body::Admin(Admin::ConfigSet { text });
-        match call(socket, &req).await {
-            Err(error) if io::stdin().is_terminal() => {
-                crate::output::error(&error, false);
-                let _ = write!(io::stderr(), "Edit again? [y/N] ");
-                let mut answer = String::new();
-                io::stdin().read_line(&mut answer).map_err(io_error)?;
-                if !answer.trim().eq_ignore_ascii_case("y") {
-                    return Err(error);
-                }
-            }
-            other => return other,
-        }
-    }
 }
 
 pub async fn run(root: &ArgMatches) -> Result<Value> {
@@ -356,7 +309,7 @@ pub async fn run(root: &ArgMatches) -> Result<Value> {
             let default_socket = socket_path(&env)?;
             let runtime = default_socket.parent().expect("socket has parent");
             req.body = Body::Admin(Admin::ConfigShow);
-            return edit(&socket, req, runtime).await;
+            return crate::edit::edit(&socket, req, runtime, root.get_flag("json")).await;
         }
         _ => {}
     }

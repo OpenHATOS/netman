@@ -22,6 +22,8 @@ pub enum Error {
     #[error("{0}")]
     Config(String),
     #[error("{0}")]
+    ConfigRejected(String),
+    #[error("{0}")]
     NotFound(String),
     #[error("ambiguous name {name}: {matches:?}")]
     Ambiguous {
@@ -49,6 +51,7 @@ impl Error {
     #[must_use]
     pub fn details(&self) -> Value {
         match self {
+            Self::ConfigRejected(_) => json!({"config_rejected":true}),
             Self::Ambiguous { matches, .. } => {
                 json!({"matches":matches.iter().map(|(id,name)| json!({"id":id,"name":name})).collect::<Vec<_>>()})
             }
@@ -78,7 +81,7 @@ impl Error {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Usage(_) => "usage",
-            Self::Config(_) => "config",
+            Self::Config(_) | Self::ConfigRejected(_) => "config",
             Self::NotFound(_) => "not_found",
             Self::Ambiguous { .. } => "ambiguous",
             Self::Unsupported { .. } => "unsupported",
@@ -98,6 +101,61 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codes_and_exit_codes() {
+        for (error, code, exit) in [
+            (Error::Usage(String::new()), "usage", 2),
+            (Error::Config(String::new()), "config", 1),
+            (Error::ConfigRejected(String::new()), "config", 1),
+            (Error::NotFound(String::new()), "not_found", 1),
+            (
+                Error::Ambiguous {
+                    name: String::new(),
+                    matches: vec![],
+                },
+                "ambiguous",
+                2,
+            ),
+            (
+                Error::Unsupported {
+                    vendor: String::new(),
+                    operation: String::new(),
+                },
+                "unsupported",
+                1,
+            ),
+            (
+                Error::Vendor(VendorError {
+                    message: String::new(),
+                    delivery: Delivery::NotSent,
+                }),
+                "vendor",
+                1,
+            ),
+            (Error::Conflict { fields: vec![] }, "conflict", 4),
+            (
+                Error::OutcomeUnknown {
+                    change_id: String::new(),
+                },
+                "outcome_unknown",
+                5,
+            ),
+            (Error::Refused { reasons: vec![] }, "refused", 6),
+            (
+                Error::LockTimeout {
+                    controller: String::new(),
+                },
+                "lock_timeout",
+                1,
+            ),
+            (Error::Storage(String::new()), "storage", 1),
+            (Error::Locked(String::new()), "locked", 7),
+        ] {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.exit_code(), exit);
+        }
+    }
 
     #[test]
     fn structured_details() {
@@ -142,6 +200,10 @@ mod tests {
             ),
             (Error::Usage("usage".into()), json!(null)),
             (Error::Config("config".into()), json!(null)),
+            (
+                Error::ConfigRejected("config".into()),
+                json!({"config_rejected":true}),
+            ),
             (Error::NotFound("missing".into()), json!(null)),
             (Error::Storage("storage".into()), json!(null)),
             (Error::Locked("locked".into()), json!(null)),

@@ -220,7 +220,10 @@ impl State {
             biased;
             _ = closing.wait_for(|value| *value) => return Err(locked()),
             result = tokio::time::timeout_at(deadline, receiver) => match result {
-                Ok(Ok((finished, result))) if finished < deadline => result?,
+                Ok(Ok((finished, result))) if finished < deadline => result.map_err(|error| match error {
+                    Error::Locked(message) => Error::Locked(format!("{message}; plug in an enrolled YubiKey")),
+                    other => other,
+                })?,
                 Ok(Err(_)) => return Err(Error::Storage("unlock worker failed".into())),
                 Ok(Ok(_)) | Err(_) => {
                     self.close();
@@ -697,7 +700,7 @@ fn validate_admin(admin: &Admin) -> Result<()> {
         Admin::ConfigSet { text }
             if REDACTION_MARKERS.iter().any(|marker| text.contains(marker)) =>
         {
-            Err(Error::Usage(
+            Err(Error::ConfigRejected(
                 "configuration contains a redaction marker".into(),
             ))
         }

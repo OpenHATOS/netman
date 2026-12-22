@@ -17,6 +17,7 @@ pub struct Failure {
     pub message: String,
     pub details: Value,
     pub unavailable: bool,
+    pub reported: bool,
 }
 
 impl From<Error> for Failure {
@@ -27,6 +28,7 @@ impl From<Error> for Failure {
             message: error.to_string(),
             details: error.details(),
             unavailable: false,
+            reported: false,
         }
     }
 }
@@ -81,6 +83,7 @@ pub async fn call(socket: &Path, req: &WireRequest) -> Result<Value> {
             message,
             details,
             unavailable: false,
+            reported: false,
         }),
     }
 }

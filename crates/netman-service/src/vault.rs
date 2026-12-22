@@ -380,7 +380,10 @@ impl Vault {
     /// # Errors
     /// Returns an error if parsing or saving fails.
     pub fn set_config_text(&mut self, text: &str) -> Result<()> {
-        let config = parse_config(text)?;
+        let config = parse_config(text).map_err(|error| match error {
+            Error::Usage(message) | Error::Config(message) => Error::ConfigRejected(message),
+            other => other,
+        })?;
         let mut plaintext = self.plaintext.clone();
         plaintext.config = Zeroizing::new(text.into());
         let result = self.save(plaintext);

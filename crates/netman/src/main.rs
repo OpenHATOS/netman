@@ -1,5 +1,6 @@
 mod cli;
 mod client;
+mod edit;
 mod output;
 
 use std::process::ExitCode;
@@ -11,13 +12,26 @@ async fn main() -> ExitCode {
     let config = matches
         .subcommand_matches("config")
         .is_some_and(|m| m.subcommand_name() == Some("show"));
+    let mut sub = &matches;
+    let mut path = Vec::new();
+    while let Some((name, next)) = sub.subcommand() {
+        path.push(name);
+        sub = next;
+    }
+    let list_group = if path.last() == Some(&"list") {
+        path.get(path.len() - 2).copied()
+    } else {
+        None
+    };
     match cli::run(&matches).await {
-        Ok(value) => match output::result(&value, json, config) {
+        Ok(value) => match output::result(&value, json, config, list_group) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         },
         Err(error) => {
-            output::error(&error, json);
+            if !error.reported {
+                output::error(&error, json);
+            }
             ExitCode::from(error.exit_code)
         }
     }
