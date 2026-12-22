@@ -327,17 +327,28 @@ async fn wireless_and_vpn_keys_are_secret() {
         "shared_secret",
         "api_key",
         "totp_token",
+        "preSharedKey",
+        "shared_key",
+        "dh_key",
+        "token",
+        "secret",
+        "certificatePem",
+        "certificate",
+        "csrf_token",
+        "ubic_2fa_token",
     ];
     let inner: serde_json::Map<_, _> = fields
         .iter()
         .map(|k| ((*k).into(), json!("invented-secret")))
         .collect();
-    let input = json!({"nested":[[inner]]});
+    let visible = json!({"has_psk":true,"has_private_key":true,"has_preshared_key":false,"preshared_key_count":2,"presharedKeyNetworkIds":["network-1"],"public_key":"example-public","ipsec_key_exchange":"ikev2","key":"country-code"});
+    let input = json!({"nested":[[inner,visible]]});
     for &kind in Kind::ALL {
         let output = redact::settings(input.as_object().unwrap(), a.schema(kind));
         for key in fields {
-            assert_eq!(output["nested"][0][0][key], redact::REDACTED);
+            assert_eq!(output["nested"][0][0][key], redact::REDACTED, "{key}");
         }
+        assert_eq!(output["nested"][0][1], visible);
     }
 }
 #[tokio::test]
@@ -389,4 +400,158 @@ async fn redirects_never_forward_key() {
     assert!(error.message.contains("302"));
     assert_eq!(s.received_requests().await.unwrap().len(), 1);
     assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_records_fail_list_and_get() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    let marker = "example-value";
+    for (kind, endpoint, record, field) in [
+        (Kind::Devices, "stat/device", json!(marker), "object"),
+        (Kind::Devices, "stat/device", json!({"name":marker}), "mac"),
+        (Kind::Devices, "stat/device", json!({"mac":""}), "mac"),
+        (
+            Kind::Clients,
+            "stat/sta",
+            json!({"mac":17,"name":marker}),
+            "mac",
+        ),
+        (
+            Kind::Networks,
+            "rest/networkconf",
+            json!({"_id":"n1","name":marker}),
+            "purpose",
+        ),
+        (
+            Kind::Networks,
+            "rest/networkconf",
+            json!({"_id":"n1","purpose":17}),
+            "purpose",
+        ),
+        (
+            Kind::Networks,
+            "rest/networkconf",
+            json!({"purpose":"corporate","external_id":"","_id":17}),
+            "external_id",
+        ),
+        (
+            Kind::Reservations,
+            "rest/user",
+            json!({"mac":"02:00:00:00:00:01","use_fixedip":marker}),
+            "use_fixedip",
+        ),
+        (
+            Kind::Ports,
+            "stat/device",
+            json!({"mac":"02:00:00:00:00:01","port_table":marker}),
+            "port_table",
+        ),
+        (
+            Kind::Ports,
+            "stat/device",
+            json!({"mac":"02:00:00:00:00:01","port_overrides":marker}),
+            "port_overrides",
+        ),
+        (
+            Kind::Ports,
+            "stat/device",
+            json!({"mac":"02:00:00:00:00:01","port_table":[marker]}),
+            "object",
+        ),
+        (
+            Kind::Ports,
+            "stat/device",
+            json!({"mac":"02:00:00:00:00:01","port_table":[{"port_idx":marker}]}),
+            "port_idx",
+        ),
+        (Kind::Ports, "stat/device", json!({"port_table":[]} ), "mac"),
+    ] {
+        s.reset().await;
+        legacy(&s, endpoint, json!([record])).await;
+        for error in [
+            a.list(kind).await.unwrap_err(),
+            a.get(kind, "absent").await.unwrap_err(),
+        ] {
+            assert_eq!(error.delivery, Delivery::Unknown);
+            assert!(
+                error.message.contains(kind.as_str()) && error.message.contains(field),
+                "{}",
+                error.message
+            );
+            assert!(!error.message.contains(marker));
+        }
+    }
+}
+
+#[tokio::test]
+async fn intentional_exclusions_are_not_errors() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    legacy(
+        &s,
+        "rest/user",
+        json!([
+            {"mac":"02:00:00:00:00:01"},
+            {"mac":"02:00:00:00:00:02","use_fixedip":false},
+            {"mac":"02:00:00:00:00:03","use_fixedip":true}
+        ]),
+    )
+    .await;
+    legacy(
+        &s,
+        "stat/device",
+        json!([
+            {"mac":"02:00:00:00:00:04"},
+            {"mac":"02:00:00:00:00:05","port_table":[{"name":"WAN"},{"port_idx":1}]}
+        ]),
+    )
+    .await;
+    let reservations = a.list(Kind::Reservations).await.unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].id, "02:00:00:00:00:03");
+    let ports = a.list(Kind::Ports).await.unwrap();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].id, "02:00:00:00:00:05:1");
+}
+
+#[tokio::test]
+async fn malformed_legacy_envelope_is_unknown() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    for value in [
+        Value::Null,
+        json!({"data":[]}),
+        json!({"meta":{},"data":[]}),
+        json!({"meta":{"rc":17},"data":[]}),
+        json!({"meta":{"rc":"ok"},"data":null}),
+    ] {
+        s.reset().await;
+        response(&s, "api/s/default/stat/device", value).await;
+        assert_eq!(
+            a.list(Kind::Devices).await.unwrap_err().delivery,
+            Delivery::Unknown
+        );
+    }
+}
+
+#[tokio::test]
+async fn official_pages_reject_repeated_ids() {
+    let s = MockServer::start().await;
+    sites(&s).await;
+    let endpoint = "/proxy/network/integration/v1/sites/site-1/dns/policies";
+    for offset in [0, 1] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(query_param("offset", offset.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"id":"example-id","domain":"host.invalid"}],"totalCount":2}),
+            ))
+            .expect(1)
+            .mount(&s)
+            .await;
+    }
+    let error = adapter(&s, "default").list(Kind::Dns).await.unwrap_err();
+    assert_eq!(error.delivery, Delivery::Unknown);
+    assert!(error.message.contains("duplicate") && !error.message.contains("example-id"));
 }

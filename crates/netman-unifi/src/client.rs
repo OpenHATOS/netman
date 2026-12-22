@@ -8,7 +8,7 @@ use reqwest::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
-use std::{error::Error as StdError, time::Duration};
+use std::{collections::HashSet, error::Error as StdError, time::Duration};
 use tokio::sync::OnceCell;
 use unifly_api::{
     ControllerPlatform, SessionClient, TlsMode, TransportConfig, session::SessionAuth,
@@ -246,13 +246,27 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> std::result::Result<Vec<Value>, VendorError> {
+        // unifly raw_delete discards the response body, so it cannot validate
+        // a legacy envelope. Deletes must use the official API.
+        if method == Method::DELETE {
+            return Err(failure(Delivery::Rejected, "legacy DELETE is unsupported"));
+        }
         let value = self
             .raw(method, &format!("api/s/{}/{path}", self.site), body, false)
             .await?;
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        if value["meta"]["rc"] != "ok" {
+        let rc = value
+            .as_object()
+            .and_then(|v| v.get("meta"))
+            .and_then(Value::as_object)
+            .and_then(|v| v.get("rc"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                failure(
+                    Delivery::Unknown,
+                    "invalid legacy envelope: missing or invalid meta.rc",
+                )
+            })?;
+        if rc != "ok" {
             let message = value["meta"]["msg"]
                 .as_str()
                 .and_then(|msg| self.safe_message(msg, body))
@@ -318,6 +332,7 @@ impl Client {
 
     async fn pages(&self, path: &str) -> std::result::Result<Vec<Value>, VendorError> {
         let mut items = Vec::new();
+        let mut seen_ids = HashSet::new();
         loop {
             let offset = items.len();
             let page = self
@@ -330,6 +345,16 @@ impl Client {
                 .await?;
             let data = array(&page)?;
             let empty = data.is_empty();
+            for item in &data {
+                if let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty())
+                    && !seen_ids.insert(id.to_owned())
+                {
+                    return Err(failure(
+                        Delivery::Unknown,
+                        "duplicate ID in controller pages",
+                    ));
+                }
+            }
             items.extend(data);
             let total = page["totalCount"]
                 .as_u64()
@@ -391,6 +416,33 @@ mod tests {
             map_error(&unifly_api::Error::Transport(error)).delivery,
             Delivery::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_delete_is_rejected_without_sending() {
+        let s = MockServer::start().await;
+        let cfg = ControllerConfig {
+            vendor: "unifi".into(),
+            url: s.uri().parse().unwrap(),
+            site: "default".into(),
+            api_key_secret: "ref".into(),
+            ca_file: None,
+            tls_insecure: false,
+        };
+        let client = Client::connect(&cfg, "example-value".into()).unwrap();
+        Mock::given(method("DELETE"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"meta":{"rc":"error","msg":"api.err.Invalid"}})),
+            )
+            .mount(&s)
+            .await;
+        let error = client
+            .legacy(Method::DELETE, "rest/networkconf/n1", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.delivery, Delivery::Rejected);
+        assert!(s.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

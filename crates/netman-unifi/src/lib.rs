@@ -66,7 +66,7 @@ impl Adapter for UnifiAdapter {
         } else {
             self.client.legacy(Method::GET, path, None).await?
         };
-        Ok(kinds::resources(kind, data))
+        kinds::resources(kind, data)
     }
     async fn get(
         &self,

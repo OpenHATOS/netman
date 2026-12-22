@@ -1,4 +1,8 @@
-use netman_core::model::{Kind, KindSchema, Resource, Settings};
+use crate::client::failure;
+use netman_core::{
+    error::{Delivery, VendorError},
+    model::{Kind, KindSchema, Resource, Settings},
+};
 use serde_json::Value;
 
 const BASE: KindSchema = KindSchema {
@@ -20,6 +24,15 @@ const BASE: KindSchema = KindSchema {
         "shared_secret",
         "api_key",
         "totp_token",
+        "preSharedKey",
+        "shared_key",
+        "dh_key",
+        "token",
+        "secret",
+        "certificatePem",
+        "certificate",
+        "csrf_token",
+        "ubic_2fa_token",
     ],
     volatile: &[],
     harmless: &[],
@@ -73,21 +86,20 @@ pub fn endpoint(kind: Kind) -> (&'static str, bool) {
 fn field<'a>(value: &'a Settings, names: &[&str]) -> Option<&'a str> {
     names
         .iter()
-        .find_map(|name| value.get(*name)?.as_str().filter(|s| !s.is_empty()))
+        .find_map(|name| value.get(*name)?.as_str().filter(|s| !s.trim().is_empty()))
 }
 
-fn resource(kind: Kind, settings: Settings) -> Option<Resource> {
-    if kind == Kind::Networks
-        && !matches!(
-            field(&settings, &["purpose"]),
-            Some("corporate" | "guest" | "vlan-only")
-        )
-    {
-        return None;
-    }
-    if kind == Kind::Reservations && settings.get("use_fixedip") != Some(&Value::Bool(true)) {
-        return None;
-    }
+fn malformed(kind: Kind, field: &str) -> VendorError {
+    failure(
+        Delivery::Unknown,
+        format!(
+            "malformed {} record: missing or invalid {field}",
+            kind.as_str()
+        ),
+    )
+}
+
+fn resource(kind: Kind, settings: Settings) -> Result<Option<Resource>, VendorError> {
     let (ids, names): (&[&str], &[&str]) = match kind {
         Kind::Devices => (&["mac"], &["name", "model"]),
         Kind::Clients | Kind::Reservations => (&["mac"], &["name", "hostname", "mac"]),
@@ -96,63 +108,112 @@ fn resource(kind: Kind, settings: Settings) -> Option<Resource> {
         Kind::Dns => (&["id"], &["domain"]),
         _ => (&["id"], &["name"]),
     };
-    let id = field(&settings, ids)?.to_owned();
+    let id = field(&settings, ids)
+        .ok_or_else(|| malformed(kind, &ids.join(" or ")))?
+        .to_owned();
+    if kind == Kind::Networks {
+        let purpose = settings
+            .get("purpose")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed(kind, "purpose"))?;
+        if !matches!(purpose, "corporate" | "guest" | "vlan-only") {
+            return Ok(None);
+        }
+    }
+    if kind == Kind::Reservations {
+        match settings.get("use_fixedip") {
+            None | Some(Value::Bool(false)) => return Ok(None),
+            Some(Value::Bool(true)) => {}
+            Some(_) => return Err(malformed(kind, "use_fixedip")),
+        }
+    }
+    if kind == Kind::Devices {
+        optional_array(kind, &settings, "port_table")?;
+        optional_array(kind, &settings, "port_overrides")?;
+    }
     let name = field(&settings, names).unwrap_or(&id).to_owned();
-    Some(Resource {
+    Ok(Some(Resource {
         kind,
         id,
         name,
         settings,
         official: None,
-    })
+    }))
 }
 
-fn ports(device: &Settings) -> Vec<Resource> {
-    let Some(mac) = field(device, &["mac"]) else {
-        return Vec::new();
-    };
+fn optional_array<'a>(
+    kind: Kind,
+    settings: &'a Settings,
+    key: &str,
+) -> Result<&'a [Value], VendorError> {
+    match settings.get(key) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(malformed(kind, key)),
+    }
+}
+
+fn indexed_ports<'a>(
+    entries: &'a [Value],
+    field: &str,
+) -> Result<Vec<(u64, &'a Settings)>, VendorError> {
+    let mut indexed = Vec::new();
+    for entry in entries {
+        let settings = entry
+            .as_object()
+            .ok_or_else(|| malformed(Kind::Ports, &format!("{field} entry object")))?;
+        // Some gateways list WAN interfaces without a switch port index.
+        let Some(idx) = settings.get("port_idx") else {
+            continue;
+        };
+        let idx = idx
+            .as_u64()
+            .ok_or_else(|| malformed(Kind::Ports, "port_idx"))?;
+        indexed.push((idx, settings));
+    }
+    Ok(indexed)
+}
+
+fn ports(device: &Settings) -> Result<Vec<Resource>, VendorError> {
+    let kind = Kind::Ports;
+    let mac = field(device, &["mac"]).ok_or_else(|| malformed(kind, "mac"))?;
     let name = field(device, &["name", "model"]).unwrap_or(mac);
-    let Some(table) = device.get("port_table").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    table
-        .iter()
-        .filter_map(|entry| {
-            let mut settings = entry.as_object()?.clone();
-            let idx = settings.get("port_idx")?.as_u64()?;
-            if let Some(entry) = device
-                .get("port_overrides")
-                .and_then(Value::as_array)
-                .and_then(|overrides| {
-                    overrides
-                        .iter()
-                        .find(|entry| entry["port_idx"].as_u64() == Some(idx))
-                })
-            {
-                settings.insert("override".into(), entry.clone());
+    let table = indexed_ports(optional_array(kind, device, "port_table")?, "port_table")?;
+    let overrides = indexed_ports(
+        optional_array(kind, device, "port_overrides")?,
+        "port_overrides",
+    )?;
+    Ok(table
+        .into_iter()
+        .map(|(idx, entry)| {
+            let mut settings = entry.clone();
+            if let Some((_, entry)) = overrides.iter().find(|(port_idx, _)| *port_idx == idx) {
+                settings.insert("override".into(), Value::Object((*entry).clone()));
             }
-            Some(Resource {
-                kind: Kind::Ports,
+            Resource {
+                kind,
                 id: format!("{mac}:{idx}"),
                 name: format!("{name} port {idx}"),
                 settings,
                 official: None,
-            })
+            }
         })
-        .collect()
+        .collect())
 }
 
-pub fn resources(kind: Kind, data: Vec<Value>) -> Vec<Resource> {
-    if kind == Kind::Ports {
-        data.iter()
-            .filter_map(Value::as_object)
-            .flat_map(ports)
-            .collect()
-    } else {
-        data.into_iter()
-            .filter_map(|value| resource(kind, value.as_object()?.clone()))
-            .collect()
+pub fn resources(kind: Kind, data: Vec<Value>) -> Result<Vec<Resource>, VendorError> {
+    let mut resources = Vec::new();
+    for value in data {
+        let Value::Object(settings) = value else {
+            return Err(malformed(kind, "object"));
+        };
+        if kind == Kind::Ports {
+            resources.extend(ports(&settings)?);
+        } else if let Some(resource) = resource(kind, settings)? {
+            resources.push(resource);
+        }
     }
+    Ok(resources)
 }
 
 pub fn official_detail(resource: &Resource) -> Option<String> {
