@@ -11,6 +11,7 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -25,6 +26,13 @@ pub trait KeySource: Send + Sync {
         keys: &KeyFile,
         ciphertext: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, EnrolledKey, Box<dyn Presence>)>;
+
+    /// Read enrollment metadata for a slot.
+    /// # Errors
+    /// Returns an error if the slot is unavailable or unsuitable.
+    fn read_slot(&self, serial: u32, slot: u8, label: &str) -> Result<EnrolledKey> {
+        crate::yubikey::read_slot(serial, slot, label)
+    }
 }
 
 pub trait Presence: Send + Sync {
@@ -58,7 +66,7 @@ pub struct Vault {
     database_key: Zeroizing<[u8; 32]>,
     next_database_key: Option<Zeroizing<[u8; 32]>>,
     unlocked_by: EnrolledKey,
-    presence: Box<dyn Presence>,
+    presence: Arc<dyn Presence>,
 }
 
 fn contains_recipient(keys: &[EnrolledKey], key: &EnrolledKey) -> bool {
@@ -252,7 +260,7 @@ impl Vault {
             database_key,
             next_database_key,
             unlocked_by,
-            presence,
+            presence: Arc::from(presence),
         })
     }
 
@@ -496,6 +504,10 @@ impl Vault {
         self.keys = keys;
         self.ignored_keys = ignored_keys(&self.keys, &self.plaintext);
         sync_parent(&self.paths.keys)
+    }
+
+    pub(crate) fn presence(&self) -> Arc<dyn Presence> {
+        self.presence.clone()
     }
 
     #[must_use]

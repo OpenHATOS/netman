@@ -24,7 +24,7 @@ pub struct Request {
     pub origin: Origin,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct ChangeOptions {
     pub dry_run: bool,
     pub force: bool,

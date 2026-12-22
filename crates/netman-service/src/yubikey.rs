@@ -64,7 +64,7 @@ fn plugin_failure(stderr: &[u8]) -> Error {
         .collect();
     let upper = line.to_ascii_uppercase();
     // Never echo age identities, recipients or PEM key material.
-    if line.is_empty()
+    if line.trim().is_empty()
         || upper.contains("AGE-PLUGIN-YUBIKEY-")
         || upper.contains("AGE-SECRET-KEY-")
         || upper.contains("AGE1")
@@ -264,8 +264,11 @@ impl Presence for KeyPresence {
 
 impl Drop for KeyPresence {
     fn drop(&mut self) {
-        if let Some(card) = self.0.take() {
-            let _ = card.disconnect(pcsc::Disposition::LeaveCard);
+        if let Some(card) = self.0.take()
+            && let Err((card, _)) = card.disconnect(pcsc::Disposition::LeaveCard)
+        {
+            // Dropping the returned handle would reset the card.
+            std::mem::forget(card);
         }
     }
 }
@@ -408,6 +411,15 @@ mod tests {
         let error = plugin_output(&path, "--identity", 123, 1).unwrap_err();
         assert!(
             matches!(error, Error::Locked(message) if message == format!("failure{}", "x".repeat(193)))
+        );
+    }
+
+    #[test]
+    fn plugin_failure_omits_empty_cleaned_line() {
+        assert!(
+            plugin_failure(b"\x01   \x02\nsecond line")
+                .to_string()
+                .contains("stderr omitted")
         );
     }
 
