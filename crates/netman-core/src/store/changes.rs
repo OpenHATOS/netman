@@ -225,6 +225,15 @@ impl Store {
     /// # Errors
     /// Returns an error if the change is missing, invalid or storage fails.
     pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
+        self.finish_with_vendor_id(id, f, None)
+    }
+
+    pub(crate) fn finish_with_vendor_id(
+        &self,
+        id: i64,
+        f: &Finish,
+        vendor_id: Option<&str>,
+    ) -> Result<()> {
         if f.outcome == Outcome::Pending {
             return Err(Error::Storage(
                 "cannot finish a change with a pending outcome".into(),
@@ -239,6 +248,12 @@ impl Store {
             return Err(Error::Storage("change already settled".into()));
         }
         c.finish = f.clone();
+        if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
+            c.new.vendor_id = vendor_id
+                .map(str::to_owned)
+                .or_else(|| f.after.as_ref().map(|resource| resource.id.clone()))
+                .or(c.new.vendor_id);
+        }
         if f.outcome == Outcome::Succeeded {
             expected::apply(&tx, &mut c)?;
         }

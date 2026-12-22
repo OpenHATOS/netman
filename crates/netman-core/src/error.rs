@@ -38,6 +38,8 @@ pub enum Error {
     Conflict { fields: Vec<String> },
     #[error("outcome unknown: {change_id}")]
     OutcomeUnknown { change_id: String },
+    #[error("change was sent but its result could not be stored: {change_id}")]
+    ResultNotStored { change_id: String },
     #[error("refused: {reasons:?}")]
     Refused { reasons: Vec<String> },
     #[error("lock timeout: {controller}")]
@@ -56,7 +58,9 @@ impl Error {
                 json!({"matches":matches.iter().map(|(id,name)| json!({"id":id,"name":name})).collect::<Vec<_>>()})
             }
             Self::Conflict { fields } => json!({"fields":fields}),
-            Self::OutcomeUnknown { change_id } => json!({"change_id":change_id}),
+            Self::OutcomeUnknown { change_id } | Self::ResultNotStored { change_id } => {
+                json!({"change_id":change_id})
+            }
             Self::Refused { reasons } => json!({"reasons":reasons}),
             Self::Unsupported { vendor, operation } => {
                 json!({"vendor":vendor,"operation":operation})
@@ -71,7 +75,7 @@ impl Error {
         match self {
             Self::Usage(_) | Self::Ambiguous { .. } => 2,
             Self::Conflict { .. } => 4,
-            Self::OutcomeUnknown { .. } => 5,
+            Self::OutcomeUnknown { .. } | Self::ResultNotStored { .. } => 5,
             Self::Refused { .. } => 6,
             Self::Locked(_) => 7,
             _ => 1,
@@ -87,7 +91,7 @@ impl Error {
             Self::Unsupported { .. } => "unsupported",
             Self::Vendor(_) => "vendor",
             Self::Conflict { .. } => "conflict",
-            Self::OutcomeUnknown { .. } => "outcome_unknown",
+            Self::OutcomeUnknown { .. } | Self::ResultNotStored { .. } => "outcome_unknown",
             Self::Refused { .. } => "refused",
             Self::LockTimeout { .. } => "lock_timeout",
             Self::Storage(_) => "storage",

@@ -193,3 +193,13 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Store {
+    pub(crate) fn read_only_for_test(&self, enabled: bool) {
+        self.lock()
+            .unwrap()
+            .pragma_update(None, "query_only", enabled)
+            .unwrap();
+    }
+}

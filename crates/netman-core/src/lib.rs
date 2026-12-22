@@ -13,3 +13,5 @@ pub mod engine;
 pub mod protocol;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+
+pub mod pipeline;

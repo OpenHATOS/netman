@@ -16,12 +16,16 @@ struct State {
     guard: GuardFinding,
     offline: bool,
     #[cfg(test)]
+    offline_after_write: bool,
+    #[cfg(test)]
     reject_operations: bool,
     next_id: u64,
 }
 
 pub struct FakeAdapter {
     state: Mutex<State>,
+    #[cfg(test)]
+    before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub calls: Mutex<Vec<String>>,
 }
 
@@ -37,10 +41,14 @@ impl FakeAdapter {
                 guard: GuardFinding::Safe,
                 offline: false,
                 #[cfg(test)]
+                offline_after_write: false,
+                #[cfg(test)]
                 reject_operations: false,
                 next_id: 0,
             }),
             calls: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            before_write: Mutex::new(None),
         }
     }
 
@@ -79,7 +87,24 @@ impl FakeAdapter {
         self.state().reject_operations = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_write(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_write.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_after_write(&self) {
+        self.state().offline_after_write = true;
+    }
+
     fn call(&self, name: &str) -> Result<MutexGuard<'_, State>, VendorError> {
+        #[cfg(test)]
+        if ["create", "update", "delete"].contains(&name) {
+            let hook = self.before_write.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self.state();
         self.calls
             .lock()
@@ -90,6 +115,11 @@ impl FakeAdapter {
                 message: "fake adapter offline".into(),
                 delivery: Delivery::NotSent,
             });
+        }
+        #[cfg(test)]
+        if ["create", "update", "delete"].contains(&name) && state.offline_after_write {
+            state.offline = true;
+            state.offline_after_write = false;
         }
         if let Some(error) = state.fail_next.take() {
             return Err(error);

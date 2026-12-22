@@ -87,23 +87,10 @@ pub(super) fn apply(conn: &Connection, c: &mut Change) -> Result<()> {
     let settings = if c.new.action == Action::Delete {
         None
     } else {
-        let after = c
-            .finish
-            .after
-            .as_ref()
-            .ok_or_else(|| Error::Storage("successful change has no readback".into()))?;
-        let settings = if let Some(tracked) = old.as_ref().and_then(|e| e.settings.as_ref()) {
-            let mut settings = tracked.clone();
-            for (key, requested) in &c.new.requested {
-                let value = after
-                    .settings
-                    .get(key)
-                    .filter(|actual| same(actual, requested))
-                    .unwrap_or(requested);
-                settings.insert(key.clone(), value.clone());
-            }
-            settings
-        } else {
+        let after = c.finish.after.as_ref();
+        let mut settings = if let Some(tracked) = old.as_ref().and_then(|e| e.settings.as_ref()) {
+            tracked.clone()
+        } else if let Some(after) = after {
             let mut settings = after.settings.clone();
             for effect in &c.finish.side_effects {
                 if let Some(before) = &effect.before {
@@ -113,7 +100,19 @@ pub(super) fn apply(conn: &Connection, c: &mut Change) -> Result<()> {
                 }
             }
             settings
+        } else {
+            c.new
+                .before
+                .as_ref()
+                .map_or_else(Settings::new, |r| r.settings.clone())
         };
+        for (key, requested) in &c.new.requested {
+            let value = after
+                .and_then(|r| r.settings.get(key))
+                .filter(|actual| same(actual, requested))
+                .unwrap_or(requested);
+            settings.insert(key.clone(), value.clone());
+        }
         Some(settings)
     };
     record(conn, c, id, old, settings)

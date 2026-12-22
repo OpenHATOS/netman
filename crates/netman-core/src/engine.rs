@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 pub struct Engine {
-    scope: Scope,
-    adapter: Arc<dyn Adapter>,
-    store: Arc<Store>,
+    pub(crate) scope: Scope,
+    pub(crate) adapter: Arc<dyn Adapter>,
+    pub(crate) store: Arc<Store>,
     // Used by the change pipeline in Task 10.
-    _change_lock: tokio::sync::Mutex<()>,
-    change_wait: Duration,
+    pub(crate) change_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) change_wait: Duration,
+    pub(crate) settle_delay: Duration,
 }
 
 pub struct Request {
@@ -38,8 +39,9 @@ impl Engine {
             scope,
             adapter,
             store,
-            _change_lock: tokio::sync::Mutex::new(()),
+            change_lock: Arc::new(tokio::sync::Mutex::new(())),
             change_wait: Duration::from_secs(30),
+            settle_delay: Duration::from_secs(10),
         }
     }
 
@@ -148,7 +150,7 @@ impl Engine {
         }
     }
 
-    fn resource_output(&self, resource: &Resource, show: bool) -> Value {
+    pub(crate) fn resource_output(&self, resource: &Resource, show: bool) -> Value {
         let schema = self.schema(resource.kind);
         let mut result = json!({"id":resource.id,"name":resource.name,"settings": visible(&resource.settings, schema)});
         if show && let Some(official) = &resource.official {
@@ -555,3 +557,6 @@ mod tests {
         assert!(fake.calls.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod pipeline_tests;
