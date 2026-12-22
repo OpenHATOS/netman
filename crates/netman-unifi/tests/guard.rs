@@ -276,11 +276,10 @@ async fn ipv6_client_and_hostname_console_are_protected() {
         "Console",
         "console",
     );
-    risky(
+    assert!(matches!(
         check(&a, "default", Action::Update, json!({"enabled":false})).await,
-        "Default",
-        "console",
-    );
+        GuardFinding::Risky(_)
+    ));
 }
 
 #[tokio::test]

@@ -17,3 +17,5 @@ pub mod testing;
 pub mod pipeline;
 
 mod undo;
+
+pub mod text;
