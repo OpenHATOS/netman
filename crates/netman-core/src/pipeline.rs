@@ -207,6 +207,20 @@ fn clean_patch(
         v => Ok(Some(v)),
     }
 }
+fn clean_settings(patch: &mut Settings, schema: &KindSchema) -> Result<()> {
+    let mut removed = vec![];
+    let cleaned = clean_patch(Value::Object(std::mem::take(patch)), schema, &mut removed)?;
+    *patch = cleaned
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if patch.is_empty() && !removed.is_empty() {
+        return Err(Error::Usage(format!(
+            "volatile fields: {}",
+            removed.join(", ")
+        )));
+    }
+    Ok(())
+}
 fn effects(c: &NewChange, after: Option<&Resource>, schema: &KindSchema) -> Vec<FieldChange> {
     let patch = sent_patch(c);
     match (&c.before, after) {
@@ -423,8 +437,6 @@ impl Engine {
         ))
     }
 
-    // Task 12 connects the pipeline to catalog writes.
-    #[allow(dead_code)] // Until catalog writes are connected.
     pub(crate) async fn change(
         &self,
         i: Intent,
@@ -462,35 +474,32 @@ impl Engine {
             return Err(Error::Locked("engine is locking".into()));
         }
         validate_patch(&Value::Object(i.patch.clone()), "settings")?;
-        if i.action != Action::Create && i.target.is_none() {
+        if i.undoes.is_none() && i.action != Action::Create && i.target.is_none() {
             return Err(Error::Usage("missing target".into()));
         }
-        let _lock = if o.dry_run {
+        let _lock = if o.dry_run && i.undoes.is_none() {
             None
         } else {
             Some(self.lock_change().await?)
         };
         let schema = self.schema(i.kind);
-        let mut removed = vec![];
-        let patch = clean_patch(
-            Value::Object(std::mem::take(&mut i.patch)),
-            schema,
-            &mut removed,
-        )?;
-        i.patch = patch
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if i.patch.is_empty() && !removed.is_empty() {
-            return Err(Error::Usage(format!(
-                "volatile fields: {}",
-                removed.join(", ")
-            )));
-        }
+        clean_settings(&mut i.patch, schema)?;
         let mut warnings = if o.dry_run {
             vec![]
         } else {
             self.settle_locked().await?.warnings
         };
+        // Recheck history under the same lock as the live read and send.
+        let undo = i.undoes.map(|id| self.undo_record(id)).transpose()?;
+        if let Some(c) = &undo {
+            self.check_undo(c)?;
+            i = crate::undo::undo_intent(c);
+            if !c.state_only && i.action == Action::Create {
+                i.patch = self.undo_create_patch(c, &mut warnings).await?;
+                validate_patch(&Value::Object(i.patch.clone()), "settings")?;
+                clean_settings(&mut i.patch, schema)?;
+            }
+        }
         if !o.dry_run {
             for old in self
                 .store
@@ -519,6 +528,9 @@ impl Engine {
                 }
             }
         }
+        if let Some(c) = undo.as_ref().filter(|c| c.state_only) {
+            return self.undo_expected(c, o, origin, warnings);
+        }
         let mut secrets = vec![];
         let mut short = vec![];
         collect_secrets(
@@ -535,6 +547,24 @@ impl Engine {
             &mut secrets,
             false,
         );
+        if let Some(c) = &undo {
+            for resource in [&c.new.before, &c.finish.after].into_iter().flatten() {
+                collect_secrets(
+                    &Value::Object(resource.settings.clone()),
+                    schema,
+                    false,
+                    &mut secrets,
+                    false,
+                );
+                collect_secrets(
+                    &Value::Object(resource.settings.clone()),
+                    schema,
+                    false,
+                    &mut short,
+                    true,
+                );
+            }
+        }
         if let Some(target) = &i.target {
             collect_secrets(
                 &Value::Object(target.settings.clone()),
@@ -545,17 +575,51 @@ impl Engine {
             );
         }
         let before = if let Some(target) = &i.target {
-            Some(
-                self.adapter
-                    .get(i.kind, &target.id)
-                    .await
-                    .map_err(|e| sanitized_error(e, &secrets, &short))?
-                    .map(|r| clean_resource(r, schema))
-                    .ok_or_else(|| Error::NotFound("target no longer exists".into()))?,
-            )
+            let found = self
+                .adapter
+                .get(i.kind, &target.id)
+                .await
+                .map_err(|e| sanitized_error(e, &secrets, &short))?
+                .map(|r| clean_resource(r, schema));
+            if found.is_none() {
+                if undo
+                    .as_ref()
+                    .is_some_and(|c| c.new.action == Action::Create)
+                {
+                    warnings.push("Created resource is already gone".into());
+                    return Ok(crate::undo::no_change(warnings));
+                }
+                return Err(Error::NotFound("target no longer exists".into()));
+            }
+            found
         } else {
             None
         };
+        if let Some(c) = &undo
+            && let Some(live) = &before
+        {
+            // Use the freshly read resource, never the snapshot in the undo intent.
+            i.patch = self.undo_live_patch(c, live, o, &mut warnings)?;
+            if i.action == Action::Update && i.patch.is_empty() {
+                return Ok(crate::undo::no_change(warnings));
+            }
+            validate_patch(&Value::Object(i.patch.clone()), "settings")?;
+            clean_settings(&mut i.patch, schema)?;
+            collect_secrets(
+                &Value::Object(i.patch.clone()),
+                schema,
+                false,
+                &mut secrets,
+                false,
+            );
+            collect_secrets(
+                &Value::Object(i.patch.clone()),
+                schema,
+                false,
+                &mut short,
+                true,
+            );
+        }
         let empty = Settings::new();
         let live = before.as_ref().map_or(&empty, |r| &r.settings);
         collect_secrets(

@@ -130,6 +130,10 @@ pub struct Change {
     pub new: NewChange,
     pub finish: Finish,
     pub state_only: bool,
+    /// A later observation cannot establish the original write's side effects.
+    /// Older records may lack this information.
+    #[serde(default)]
+    pub settled_late: Option<bool>,
     pub expected_before: Option<Settings>,
     pub expected_after: Option<Settings>,
 }
@@ -169,6 +173,7 @@ fn pending(c: &NewChange) -> Change {
             error: None,
         },
         state_only: false,
+        settled_late: Some(false),
         expected_before: None,
         expected_after: None,
     }
@@ -265,6 +270,7 @@ impl Store {
             return Err(Error::Storage("change already settled".into()));
         }
         c.finish = f.clone();
+        c.settled_late = Some(delayed);
         if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
             c.new.vendor_id = f
                 .after
@@ -286,6 +292,14 @@ impl Store {
     /// # Errors
     /// Returns an error if the resource ID is missing or storage fails.
     pub fn record_state_only(&self, c: &NewChange, settings: &Settings) -> Result<i64> {
+        self.record_expected_only(c, Some(settings.clone()))
+    }
+
+    pub(crate) fn record_expected_only(
+        &self,
+        c: &NewChange,
+        settings: Option<Settings>,
+    ) -> Result<i64> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -298,6 +312,19 @@ impl Store {
         tx.commit().map_err(storage)?;
         Ok(id)
     }
+    pub(crate) fn undone_by(&self, scope: &Scope, id: i64) -> Result<Option<i64>> {
+        self.lock()?
+            .query_row(
+                "SELECT id FROM changes WHERE controller=?1 AND outcome='succeeded'
+             AND json_extract(record, '$.new.scope.site')=?2
+             AND json_extract(record, '$.new.undoes')=?3 ORDER BY id DESC LIMIT 1",
+                params![scope.controller, scope.site, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
     /// Read a change by ID.
     /// # Errors
     /// Returns an error if storage fails.

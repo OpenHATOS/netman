@@ -15,3 +15,5 @@ pub mod protocol;
 pub mod testing;
 
 pub mod pipeline;
+
+mod undo;

@@ -251,7 +251,9 @@ impl Engine {
     /// Returns an error if inputs are invalid, the operation is unsupported, or the read fails.
     pub async fn execute(&self, op: &Operation, req: Request) -> Result<Value> {
         validate(op, &req.inputs)?;
-        if op.class == OpClass::Config || (op.kind.is_some() && !self.adapter.supports(op)) {
+        if (op.class == OpClass::Config && op.verb != Verb::Undo)
+            || (op.kind.is_some() && !self.adapter.supports(op))
+        {
             return Err(self.unsupported(op));
         }
         match op.verb {
@@ -283,6 +285,10 @@ impl Engine {
                     json!({"items": changes.into_iter().map(|c| self.change_output(c)).collect::<Vec<_>>() }),
                 )
             }
+            Verb::Undo => {
+                let id = parse_id(target(&req.inputs)?)?;
+                Ok(json!(self.undo(id, &req.options, req.origin).await?))
+            }
             Verb::ChangeShow => {
                 let id = parse_id(target(&req.inputs)?)?;
                 self.try_settle().await;
@@ -307,6 +313,7 @@ impl Engine {
     }
 
     fn change_output(&self, mut change: Change) -> Value {
+        let undoable = self.check_undo(&change).is_ok();
         let schema = self.schema(change.new.kind);
         if let Value::Object(inputs) = &change.new.inputs {
             change.new.inputs = json!(visible(inputs, schema));
@@ -322,7 +329,9 @@ impl Engine {
         change.finish.side_effects = redact::changes(&change.finish.side_effects, schema);
         change.expected_before = change.expected_before.as_ref().map(|s| visible(s, schema));
         change.expected_after = change.expected_after.as_ref().map(|s| visible(s, schema));
-        json!(change)
+        let mut output = json!(change);
+        output["undoable"] = json!(undoable);
+        output
     }
 }
 
@@ -610,6 +619,7 @@ mod tests {
                 error: None,
             },
             state_only: false,
+            settled_late: Some(false),
             expected_before: Some(settings.clone()),
             expected_after: Some(settings),
         };

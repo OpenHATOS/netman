@@ -538,7 +538,7 @@ async fn execute(
     request: Request,
 ) -> Result<Value> {
     #[cfg(test)]
-    if op.class == OpClass::Config && state.adapter.is_some() {
+    if op.class == OpClass::Config && op.verb != catalog::Verb::Undo && state.adapter.is_some() {
         use netman_core::{pipeline::Intent, store::Action};
         let intent = Intent {
             operation: op.tool_name(),

@@ -120,10 +120,14 @@ pub(super) fn apply(conn: &Connection, c: &mut Change, delayed: bool) -> Result<
     };
     record(conn, c, id, old, settings)
 }
-pub(super) fn state_only(conn: &Connection, c: &mut Change, settings: &Settings) -> Result<()> {
+pub(super) fn state_only(
+    conn: &Connection,
+    c: &mut Change,
+    settings: Option<Settings>,
+) -> Result<()> {
     let id = vendor_id(c)?.to_owned();
     let old = read(conn, &c.new.scope, c.new.kind, &id)?;
-    record(conn, c, id, old, Some(settings.clone()))
+    record(conn, c, id, old, settings)
 }
 impl Store {
     /// Read the expected state for a resource.
