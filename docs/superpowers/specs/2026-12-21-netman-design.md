@@ -276,6 +276,17 @@ SQLite is the permanent record. The telemetry server may expire old data, so it 
 5. Expected state: adopt, set, diff and apply.
 6. Agent skill, README and install instructions.
 
+## Confirmed by the live read check
+
+Run on 2026-12-22 against a UDM Pro with Network 11.1.65, with a real YubiKey. Only reads were sent.
+
+- One API key reads all eleven kinds, through the official API and the undocumented one. No second login is needed for reads.
+- Every network and WiFi network has an `external_id`, which links the two APIs.
+- Unlocking needs no PIN or touch. After the key is unplugged the service ends in under two seconds, and commands exit 7. When the key is back, the next command works with no other step.
+- Other YubiKey software, such as `ykman`, resets the card. PC/SC reports a reset and a removal differently, so a reset does not lock netman.
+- Device records hold secrets whose names do not start with `x_`, such as a syslog key and a guest token. Secret names are matched by ending as well.
+- Many fields of devices, ports and clients change by themselves within seconds. They are treated as live status and never count as changes.
+
 ## Unverified
 
 - Ubiquiti's own documentation site could not be read. unifly 0.16.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.
