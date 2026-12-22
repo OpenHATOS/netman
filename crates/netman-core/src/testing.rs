@@ -48,6 +48,7 @@ type Pause = (
 pub struct FakeAdapter {
     write_pause: Mutex<Option<Pause>>,
     readback_pause: Mutex<Option<Pause>>,
+    get_pause: Mutex<Option<Pause>>,
     readback_ready: Mutex<bool>,
     state: Mutex<State>,
     #[cfg(test)]
@@ -61,6 +62,7 @@ impl FakeAdapter {
         Self {
             write_pause: Mutex::new(None),
             readback_pause: Mutex::new(None),
+            get_pause: Mutex::new(None),
             readback_ready: Mutex::new(false),
             state: Mutex::new(State {
                 resources,
@@ -100,6 +102,10 @@ impl FakeAdapter {
 
     pub fn pause_next_write(&self) -> Pause {
         Self::pause(&self.write_pause)
+    }
+
+    pub fn pause_next_get(&self) -> Pause {
+        Self::pause(&self.get_pause)
     }
 
     pub fn pause_readback(&self) -> Pause {
@@ -307,6 +313,8 @@ impl Adapter for FakeAdapter {
             .collect())
     }
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError> {
+        let pause = self.get_pause.lock().unwrap().take();
+        Self::wait_pause(pause).await;
         let pause = if *self.readback_ready.lock().unwrap() {
             self.readback_pause.lock().unwrap().take()
         } else {

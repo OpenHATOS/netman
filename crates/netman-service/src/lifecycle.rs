@@ -122,9 +122,12 @@ fn instance_lock(db: &Path) -> Result<fs::File> {
 }
 
 async fn run_inner(listener: UnixListener, state: State, drain: Duration) -> Result<()> {
+    run_shared(listener, Arc::new(state), drain).await
+}
+
+async fn run_shared(listener: UnixListener, state: Arc<State>, drain: Duration) -> Result<()> {
     let lock = instance_lock(&state.options.db)?;
     state.refresh_status(None);
-    let state = Arc::new(state);
     let mut connections = JoinSet::new();
     let mut tick = tokio::time::interval(state.options.poll);
     let mut closing = state.closing.subscribe();
@@ -210,14 +213,27 @@ async fn run_inner(listener: UnixListener, state: State, drain: Duration) -> Res
             }
         }
     };
+    finish_shutdown(listener, state, lock, connections, timed_out).await
+}
+
+async fn finish_shutdown(
+    listener: UnixListener,
+    state: Arc<State>,
+    lock: fs::File,
+    mut connections: JoinSet<()>,
+    timed_out: bool,
+) -> Result<()> {
     state.close();
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    if timed_out || state.blocking_count() != 0 {
-        // Never take session locks that a stuck worker may own. The service
-        // entry point exits the process after this error.
+    let tasks_joined = state.cancel_and_join_tasks().await;
+    if timed_out || state.blocking_count() != 0 || !tasks_joined {
+        // The service exits on this path. Retain state and the instance lock
+        // in case an unjoined worker still uses them.
+        std::mem::forget(state);
+        std::mem::forget(lock);
         return Err(Error::Storage(
-            "service shutdown limit reached with blocking work still running".into(),
+            "service shutdown limit reached with work still running".into(),
         ));
     }
     state.clear();
@@ -240,11 +256,11 @@ mod tests {
     };
     use age::x25519::Identity;
     use netman_core::{
-        adapter::Adapter,
+        adapter::{Adapter, GuardFinding},
         engine::ChangeOptions,
         model::{Kind, Settings},
         protocol::{Admin, Body, PROTOCOL_VERSION, WireOrigin, WireRequest, WireResponse},
-        store::{DbKey, Interface, Outcome, Store},
+        store::{Action, DbKey, Interface, NewChange, Origin, Outcome, Scope, Store},
         testing::FakeAdapter,
     };
     use serde_json::json;
@@ -422,6 +438,28 @@ mod tests {
             options: ChangeOptions::default(),
         }
     }
+    type StoreWitness = Arc<std::sync::Mutex<Option<std::sync::Weak<Store>>>>;
+    fn watch_store(state: &mut State) -> StoreWitness {
+        let witness = Arc::new(std::sync::Mutex::new(None));
+        let weak = witness.clone();
+        state.before_read = Some(Arc::new(move |store| {
+            *weak.lock().unwrap() = Some(store);
+        }));
+        witness
+    }
+
+    fn assert_store_released(witness: &StoreWitness) {
+        assert!(
+            witness
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .is_none()
+        );
+    }
+
     async fn drain_test(release: bool, stop_signal: bool) {
         let mut fixture = Fixture::new();
         // Keep the presence deadline tolerant of parallel test scheduling.
@@ -436,6 +474,7 @@ mod tests {
         };
         let mut state = State::new(f.options.clone(), f.source.clone());
         state.adapter = Some(fake.clone());
+        let store_weak = watch_store(&mut state);
         let socket = listener(&f.socket).unwrap();
         let service = tokio::spawn(run_inner(socket, state, drain));
         let client = f.clone();
@@ -477,6 +516,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let response = operation.await.unwrap();
+        assert_store_released(&store_weak);
+        assert_eq!(Arc::strong_count(&fake), 1);
         if release {
             assert!(matches!(response, Some(WireResponse::Ok(_))));
         } else {
@@ -561,6 +602,158 @@ mod tests {
     #[tokio::test]
     async fn stop_drains_active_changes() {
         drain_test(true, true).await;
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)] // Software-only test identities.
+    async fn removing_unlocking_key_drains_and_redacts_reply() {
+        let mut fixture = Fixture::new();
+        fixture.options.poll = Duration::from_millis(50);
+        let f = Arc::new(fixture);
+        let second = Software {
+            identity: Identity::generate(),
+            plugged: Arc::new(AtomicBool::new(true)),
+            unlock_block: Arc::new(Block::default()),
+            slot_block: Arc::new(Block::default()),
+        };
+        let mut vault = Vault::unlock(&f.options.paths, f.source.as_ref()).unwrap();
+        vault
+            .add_key(EnrolledKey {
+                serial: 2,
+                slot: 1,
+                label: "second".into(),
+                identity: "software".into(),
+                recipient: second.identity.to_public().to_string(),
+            })
+            .unwrap();
+        drop(vault);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        let value = ["test", "credential"].join("-");
+        fake.set_guard(GuardFinding::PathUnknown(format!("warning {value}")));
+        let (entered, release) = fake.pause_next_write();
+        let mut state = State::new(f.options.clone(), f.source.clone());
+        state.adapter = Some(fake.clone());
+        let state = Arc::new(state);
+        let service = tokio::spawn(run_shared(
+            listener(&f.socket).unwrap(),
+            state.clone(),
+            Duration::from_secs(2),
+        ));
+        let client = f.clone();
+        let operation = tokio::spawn(async move { client.request(change()).await });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let client = f.clone();
+        let queued = tokio::spawn(async move { client.request(change()).await });
+        assert!(matches!(f.request(read()).await, WireResponse::Ok(_)));
+        assert!(matches!(
+            f.request(Body::Admin(Admin::KeyRemove { serial: 1 })).await,
+            WireResponse::Ok(_)
+        ));
+        assert!(state.plaintext_cleared());
+        assert!(
+            matches!(queued.await.unwrap(), WireResponse::Err { code, .. } if code == "locked")
+        );
+        assert!(!service.is_finished());
+        release.notify_one();
+        let response = operation.await.unwrap();
+        assert!(matches!(response, WireResponse::Ok(_)));
+        let response = serde_json::to_string(&response).unwrap();
+        assert!(!response.contains(&value));
+        assert!(response.contains("[redacted]"));
+        tokio::time::timeout(Duration::from_secs(3), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let vault = Vault::unlock(&f.options.paths, &second).unwrap();
+        let store = Store::open(&f.options.db, &DbKey::from_bytes(*vault.db_key())).unwrap();
+        assert_eq!(
+            store.change(1).unwrap().unwrap().finish.outcome,
+            Outcome::Succeeded
+        );
+        assert!(store.change(2).unwrap().is_none());
+        assert_eq!(fake.list(Kind::Networks).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_paused_background_settlement() {
+        let mut fixture = Fixture::new();
+        fixture.options.poll = Duration::from_millis(50);
+        let f = Arc::new(fixture);
+        let vault = Vault::unlock(&f.options.paths, f.source.as_ref()).unwrap();
+        fs::create_dir_all(f.options.db.parent().unwrap()).unwrap();
+        fs::set_permissions(
+            f.options.db.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let store = Store::open(&f.options.db, &DbKey::from_bytes(*vault.db_key())).unwrap();
+        let id = store
+            .insert_pending(&NewChange {
+                scope: Scope {
+                    controller: "lab".into(),
+                    site: "default".into(),
+                },
+                operation: "networks_create".into(),
+                action: Action::Create,
+                kind: Kind::Networks,
+                vendor_id: Some("fake-1".into()),
+                name: "test".into(),
+                inputs: json!({}),
+                requested: Settings::new(),
+                before: None,
+                existing_ids: vec![],
+                origin: Origin {
+                    interface: Interface::Cli,
+                    os_user: "test".into(),
+                    pid: 1,
+                    client: None,
+                    actor: None,
+                    reason: None,
+                },
+                forced: false,
+                undoes: None,
+            })
+            .unwrap();
+        drop(store);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        let (entered, _release) = fake.pause_next_get();
+        let mut state = State::new(f.options.clone(), f.source.clone());
+        state.adapter = Some(fake.clone());
+        let store_weak = watch_store(&mut state);
+        let service = tokio::spawn(run_inner(
+            listener(&f.socket).unwrap(),
+            state,
+            Duration::from_secs(1),
+        ));
+        assert!(matches!(
+            f.request(Body::Execute {
+                tool: "networks_list".into(),
+                inputs: Settings::new(),
+                options: ChangeOptions::default()
+            })
+            .await,
+            WireResponse::Ok(_)
+        ));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        assert!(matches!(f.request(read()).await, WireResponse::Ok(_)));
+        stop(&f).await;
+        tokio::time::timeout(Duration::from_secs(2), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_store_released(&store_weak);
+        assert_eq!(Arc::strong_count(&fake), 1);
+        let store = Store::open(&f.options.db, &DbKey::from_bytes(*vault.db_key())).unwrap();
+        assert_eq!(
+            store.change(id).unwrap().unwrap().finish.outcome,
+            Outcome::Pending
+        );
     }
 
     fn read() -> Body {

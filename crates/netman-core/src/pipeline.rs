@@ -436,9 +436,18 @@ impl Engine {
         }
         let engine = self.clone();
         let options = o.clone();
-        tokio::spawn(async move { engine.run_change(i, &options, origin).await })
-            .await
-            .map_err(|_| Error::Storage("change worker failed".into()))?
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.drain.spawn(async move {
+            let result = engine.run_change(i, &options, origin).await;
+            let _ = sender.send(result);
+        })?;
+        receiver.await.map_err(|_| {
+            if self.is_accepting() {
+                Error::Storage("change worker failed".into())
+            } else {
+                Error::Locked("engine is locking".into())
+            }
+        })?
     }
 
     // Keep the ordered transaction steps together.
@@ -623,6 +632,7 @@ impl Engine {
                 let mut settings = expected.settings.unwrap_or(planned);
                 settings.extend(c.requested.clone());
                 if !o.dry_run {
+                    let _sending = self.drain.begin_send()?;
                     result.change_id =
                         Some(format_id(self.store.record_state_only(&c, &settings)?));
                     result.status = Status::StateUpdated;
@@ -674,9 +684,11 @@ impl Engine {
                 .map(|r| r.id)
                 .collect();
         }
-        if !self.is_accepting() {
-            return Err(Error::Locked("engine is locking".into()));
-        }
+        #[cfg(test)]
+        self.drain.wait_send_pause(false).await;
+        let _sending = self.drain.begin_send()?;
+        #[cfg(test)]
+        self.drain.wait_send_pause(true).await;
         let id = self.store.insert_pending(&c)?;
         let sent = match c.action {
             Action::Create => self.adapter.create(c.kind, &c.requested).await.map(Some),

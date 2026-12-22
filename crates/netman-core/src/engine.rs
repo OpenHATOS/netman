@@ -7,7 +7,11 @@ use crate::{
     store::{Change, ChangeFilter, Origin, Scope, Store, parse_id},
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::task::{Id, JoinHandle};
 
 #[derive(Clone)]
 pub struct Engine {
@@ -23,17 +27,130 @@ pub struct Engine {
 pub struct ChangeDrain {
     pub(crate) lock: tokio::sync::Mutex<()>,
     pub(crate) accepting: tokio::sync::watch::Sender<bool>,
+    gate: Mutex<DrainState>,
+    #[cfg(test)]
+    before_send: Mutex<Option<SendPause>>,
+    #[cfg(test)]
+    after_send: Mutex<Option<SendPause>>,
 }
 
+#[derive(Default)]
+struct DrainState {
+    sending: Option<Id>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+pub(crate) struct Sending<'a>(&'a ChangeDrain);
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.gate().sending = None;
+    }
+}
+
+#[cfg(test)]
+type SendPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 impl ChangeDrain {
-    /// Refuse new and queued changes.
+    fn new() -> Self {
+        Self {
+            lock: tokio::sync::Mutex::new(()),
+            accepting: tokio::sync::watch::channel(true).0,
+            gate: Mutex::new(DrainState::default()),
+            #[cfg(test)]
+            before_send: Mutex::new(None),
+            #[cfg(test)]
+            after_send: Mutex::new(None),
+        }
+    }
+
+    fn gate(&self) -> MutexGuard<'_, DrainState> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuse new and queued changes; cancel preparations that have not committed to sending.
     pub fn stop_accepting(&self) {
+        let gate = self.gate();
         self.accepting.send_replace(false);
+        for task in &gate.tasks {
+            if Some(task.id()) != gate.sending {
+                task.abort();
+            }
+        }
+    }
+
+    pub(crate) fn spawn(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let mut gate = self.gate();
+        if !*self.accepting.borrow() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
+        gate.tasks.retain(|task| !task.is_finished());
+        gate.tasks.push(tokio::spawn(work));
+        Ok(())
+    }
+
+    pub(crate) fn begin_send(&self) -> Result<Sending<'_>> {
+        let mut gate = self.gate();
+        if !*self.accepting.borrow() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
+        gate.sending = Some(tokio::task::id());
+        Ok(Sending(self))
     }
 
     /// Wait for the current change to complete, up to the supplied limit.
     pub async fn finish_current(&self, limit: Duration) -> bool {
         tokio::time::timeout(limit, self.lock.lock()).await.is_ok()
+    }
+
+    /// Cancel all remaining change tasks after the drain deadline.
+    pub fn abort_tasks(&self) {
+        for task in &self.gate().tasks {
+            task.abort();
+        }
+    }
+
+    /// Join all registered tasks after admission has closed.
+    pub async fn join_tasks(&self) {
+        let tasks = std::mem::take(&mut self.gate().tasks);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn pause(slot: &Mutex<Option<SendPause>>) -> SendPause {
+        let pair = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *slot.lock().unwrap() = Some(pair.clone());
+        pair
+    }
+    #[cfg(test)]
+    pub(crate) fn pause_before_send(&self) -> SendPause {
+        Self::pause(&self.before_send)
+    }
+    #[cfg(test)]
+    pub(crate) fn pause_after_send_transition(&self) -> SendPause {
+        Self::pause(&self.after_send)
+    }
+    #[cfg(test)]
+    pub(crate) async fn wait_send_pause(&self, after: bool) {
+        let slot = if after {
+            &self.after_send
+        } else {
+            &self.before_send
+        };
+        let pause = slot.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
     }
 }
 
@@ -57,10 +174,7 @@ impl Engine {
             scope,
             adapter,
             store,
-            drain: Arc::new(ChangeDrain {
-                lock: tokio::sync::Mutex::new(()),
-                accepting: tokio::sync::watch::channel(true).0,
-            }),
+            drain: Arc::new(ChangeDrain::new()),
             change_wait: Duration::from_secs(30),
             settle_delay: Duration::from_secs(10),
         }

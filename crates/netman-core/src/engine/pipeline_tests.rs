@@ -1021,3 +1021,75 @@ async fn history_reads_stay_available_when_settling_is_busy_or_offline() {
     ));
     assert_eq!(writes(&f), 0);
 }
+
+#[tokio::test]
+async fn stop_wins_before_send_transition() {
+    let (e, f, _dir) = setup();
+    let (entered, release) = e.drain.pause_before_send();
+    let operation = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":30})).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    e.stop_accepting();
+    release.notify_one();
+    assert!(matches!(operation.await.unwrap(), Err(Error::Locked(_))));
+    assert!(e.finish_current(Duration::from_secs(1)).await);
+    assert!(e.store.change(1).unwrap().is_none());
+    assert_eq!(writes(&f), 0);
+}
+
+#[tokio::test]
+async fn send_transition_wins_before_stop() {
+    let (e, f, _dir) = setup();
+    let (entered, release) = e.drain.pause_after_send_transition();
+    let operation = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":30})).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert!(e.store.change(1).unwrap().is_none());
+    e.stop_accepting();
+    assert!(!e.finish_current(Duration::from_millis(10)).await);
+    release.notify_one();
+    assert_eq!(operation.await.unwrap().unwrap().status, Status::Changed);
+    assert!(e.finish_current(Duration::from_secs(1)).await);
+    assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn slow_history_settlement_times_out_and_releases_lock() {
+    for tool in ["changes_list", "changes_show"] {
+        let (e, f, _dir) = setup();
+        e.store.insert_pending(&seed(&e)).unwrap();
+        let (entered, _release) = f.pause_next_get();
+        let inputs = if tool == "changes_show" {
+            json!({"target":"chg_0001"})
+        } else {
+            json!({})
+        };
+        let read = e.execute(
+            crate::catalog::find(tool).unwrap(),
+            Request {
+                inputs: settings(inputs),
+                options: ChangeOptions::default(),
+                origin: origin(),
+            },
+        );
+        tokio::time::timeout(Duration::from_millis(500), read)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), entered.notified())
+            .await
+            .unwrap();
+        assert!(e.drain.lock.try_lock().is_ok());
+        assert_eq!(row(&e).finish.outcome, Outcome::Pending);
+        assert_eq!(writes(&f), 0);
+    }
+}

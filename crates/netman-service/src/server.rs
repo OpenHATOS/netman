@@ -101,7 +101,8 @@ pub(crate) struct State {
     pub options: ServiceOptions,
     source: Arc<dyn KeySource>,
     session: Mutex<Option<Session>>,
-    drain_engines: Mutex<Vec<std::sync::Weak<ChangeDrain>>>,
+    drain_engines: Mutex<Vec<Arc<ChangeDrain>>>,
+    settling: Mutex<tokio::task::JoinSet<()>>,
     session_gate: Arc<AsyncMutex<()>>,
     pub presence: Mutex<Option<Arc<dyn Presence>>>,
     pub closing: watch::Sender<bool>,
@@ -128,6 +129,7 @@ impl State {
             source,
             session: Mutex::new(None),
             drain_engines: Mutex::new(Vec::new()),
+            settling: Mutex::new(tokio::task::JoinSet::new()),
             session_gate: Arc::new(AsyncMutex::new(())),
             presence: Mutex::new(None),
             closing: watch::channel(false).0,
@@ -149,20 +151,30 @@ impl State {
     }
     pub fn close(&self) {
         self.blocking.close();
-        let engines = self.drain_engines.lock().unwrap();
-        for engine in engines.iter().filter_map(std::sync::Weak::upgrade) {
-            engine.stop_accepting();
+        {
+            let engines = self.drain_engines.lock().unwrap();
+            for engine in engines.iter() {
+                engine.stop_accepting();
+            }
+            self.closing.send_replace(true);
         }
-        self.closing.send_replace(true);
+        self.settling.lock().unwrap().abort_all();
+        self.secrets.lock().unwrap().clear();
+        self.drop_closed_session();
     }
+
+    // A session worker may be rekeying or saving the vault. Never wait for its lock
+    // in close(); the worker performs the same cleanup after releasing its guard.
+    fn drop_closed_session(&self) {
+        if *self.closing.borrow()
+            && let Ok(mut session) = self.session.try_lock()
+        {
+            drop(session.take());
+        }
+    }
+
     pub(crate) async fn finish_current(&self, limit: Duration) -> bool {
-        let engines: Vec<_> = self
-            .drain_engines
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .collect();
+        let engines = self.drain_engines.lock().unwrap().clone();
         let deadline = tokio::time::Instant::now() + limit;
         for engine in engines {
             if !engine
@@ -174,6 +186,24 @@ impl State {
         }
         true
     }
+
+    pub(crate) async fn cancel_and_join_tasks(&self) -> bool {
+        let engines = self.drain_engines.lock().unwrap().clone();
+        for engine in &engines {
+            engine.abort_tasks();
+        }
+        let mut settling = std::mem::take(&mut *self.settling.lock().unwrap());
+        settling.abort_all();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while settling.join_next().await.is_some() {}
+            for engine in engines {
+                engine.join_tasks().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     fn fail(&self) {
         self.failed.send_replace(true);
         self.close();
@@ -263,7 +293,12 @@ impl State {
             }
         };
         let state = self.clone();
-        self.blocking(move || state.install_vault(vault)).await
+        self.blocking(move || {
+            let result = state.install_vault(vault);
+            state.drop_closed_session();
+            result
+        })
+        .await
     }
 
     fn install_vault(&self, mut vault: Vault) -> Result<()> {
@@ -277,8 +312,9 @@ impl State {
         };
         self.check()?;
         *self.presence.lock().unwrap() = Some(vault.presence());
-        self.capture_secrets(&vault);
         let mut session = self.session.lock().unwrap();
+        self.check()?;
+        self.capture_secrets(&vault);
         *session = Some(Session {
             vault,
             store,
@@ -308,14 +344,12 @@ impl State {
         for controller in controllers {
             if let Ok(execution) = self.engine(Some(&controller)) {
                 let engine = execution.engine;
-                let mut closing = self.closing.subscribe();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = closing.wait_for(|value| *value) => {}
-                        _ = tokio::time::timeout(Duration::from_secs(30), engine.settle()) => {}
-                    }
-                });
+                let mut settling = self.settling.lock().unwrap();
+                if self.check().is_ok() {
+                    settling.spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), engine.settle()).await;
+                    });
+                }
             }
         }
         Ok(())
@@ -379,7 +413,11 @@ impl State {
                     self.close();
                 }
                 result?;
-                self.refresh_status(Some(&s.vault));
+                if !in_use {
+                    self.capture_secrets(&s.vault);
+                    self.refresh_status(Some(&s.vault));
+                    s.engines.clear();
+                }
                 return Ok(
                     json!({"message":"Old backups that this key could open remain readable. If the YubiKey was lost, replace the controller's API key."}),
                 );
@@ -441,8 +479,7 @@ impl State {
         {
             let mut engines = self.drain_engines.lock().unwrap();
             self.check()?;
-            engines.retain(|handle| handle.strong_count() != 0);
-            engines.push(Arc::downgrade(&engine.drain_handle()));
+            engines.push(engine.drain_handle());
         }
         session.engines.insert(name.into(), engine.clone());
         Ok(Execution {
@@ -455,12 +492,19 @@ impl State {
         })
     }
     fn capture_secrets(&self, vault: &Vault) {
-        let mut secrets = self.secrets.lock().unwrap();
-        *secrets = vault
+        let captured = vault
             .secret_names()
             .iter()
             .filter_map(|name| vault.secret(name).ok())
             .collect();
+        let mut secrets = self.secrets.lock().unwrap();
+        if self.check().is_ok() {
+            *secrets = captured;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn plaintext_cleared(&self) -> bool {
+        self.session.lock().unwrap().is_none() && self.secrets.lock().unwrap().is_empty()
     }
     fn secrets(&self) -> Vec<SecretString> {
         self.secrets.lock().unwrap().clone()
@@ -557,7 +601,9 @@ async fn with_session<T: Send + 'static>(
         .blocking(move || {
             let _gate = gate;
             worker.check()?;
-            action(&worker)
+            let result = action(&worker);
+            worker.drop_closed_session();
+            result
         })
         .await
 }
