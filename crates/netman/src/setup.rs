@@ -215,11 +215,11 @@ pub async fn run_service(root: &ArgMatches) -> Result<()> {
     for (dir, _) in directories {
         check_directory(dir)?;
     }
-    let listener = lifecycle::listener(&socket)?;
     let mut created = Created::default();
     for (dir, secure) in directories {
         created.directory(dir, secure)?;
     }
+    let listener = lifecycle::listener(&socket)?;
     lifecycle::run(
         listener,
         Arc::new(YubiKeySource),
@@ -521,11 +521,7 @@ pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value
             .join("systemd/user")
     });
     let install_units = !matches.get_flag("no-systemd");
-    let unit_dir = if install_units {
-        Some(unit_dir?)
-    } else {
-        unit_dir.ok()
-    };
+    let unit_dir = if install_units { Some(unit_dir?) } else { None };
     let unit_paths = unit_dir
         .as_ref()
         .map(|dir| (dir.join("netman.socket"), dir.join("netman.service")));

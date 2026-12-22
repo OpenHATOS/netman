@@ -585,3 +585,41 @@ fn custom_xdg_paths_are_forwarded_to_unit() {
         assert_eq!(unit.contains("--db"), custom_data);
     }
 }
+
+#[test]
+fn init_no_systemd_ignores_existing_units() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    let units = f.dir.path().join("systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    for name in ["netman.socket", "netman.service"] {
+        fs::write(units.join(name), "existing").unwrap();
+    }
+    let output = f.init();
+    assert!(output.status.success(), "{}", stderr(&output));
+    for name in ["netman.socket", "netman.service"] {
+        assert_eq!(fs::read_to_string(units.join(name)).unwrap(), "existing");
+    }
+}
+
+#[test]
+fn service_refused_folder_leaves_no_socket() {
+    let f = Fixture::new();
+    let parent = f.dir.path().join("read-only");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let socket = f.dir.path().join("runtime/socket");
+    let output = f
+        .cmd()
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--config-dir")
+        .arg(parent.join("config"))
+        .args(["service", "run"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("local setup operation failed"));
+    assert!(!socket.exists());
+}
