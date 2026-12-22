@@ -174,7 +174,7 @@ fn create_files(
     paths: &VaultPaths,
     key_file: NamedTempFile,
     config_file: NamedTempFile,
-) -> Result<()> {
+) -> Result<(fs::File, fs::File)> {
     let installed_keys = create_file(key_file, &paths.keys)?;
     let result = sync_parent(&paths.keys).and_then(|()| {
         let installed_config = create_file(config_file, &paths.config)?;
@@ -182,12 +182,12 @@ fn create_files(
             remove_created(&paths.config, &installed_config)?;
             return Err(error);
         }
-        Ok(())
+        Ok(installed_config)
     });
     if result.is_err() {
         remove_created(&paths.keys, &installed_keys)?;
     }
-    result
+    result.map(|config| (installed_keys, config))
 }
 
 impl Vault {
@@ -195,6 +195,18 @@ impl Vault {
     /// # Errors
     /// Returns an error for invalid configuration, enrollment or existing files.
     pub fn create(paths: &VaultPaths, keys: KeyFile, config_text: &str) -> Result<()> {
+        Self::create_with_files(paths, keys, config_text).map(drop)
+    }
+
+    /// Create a vault and return the installed key and configuration file handles
+    /// so setup can identify its own files during a subsequent rollback.
+    /// # Errors
+    /// Returns an error for invalid configuration, enrollment or existing files.
+    pub fn create_with_files(
+        paths: &VaultPaths,
+        keys: KeyFile,
+        config_text: &str,
+    ) -> Result<(fs::File, fs::File)> {
         parse_config(config_text)?;
         keys.validate()?;
         if paths.keys.try_exists().map_err(storage)?

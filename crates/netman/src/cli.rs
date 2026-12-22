@@ -140,7 +140,10 @@ pub fn command() -> Command {
             .subcommand(Command::new("run")),
     )
     .subcommand(Command::new("status"))
-    .subcommand(Command::new("lock"))
+    .subcommand(
+        Command::new("lock")
+            .about("Lock the service; requires XDG_RUNTIME_DIR (no hold file without it)"),
+    )
     .subcommand(Command::new("unlock"))
 }
 

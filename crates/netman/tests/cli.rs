@@ -109,7 +109,7 @@ impl Fixture {
         let options = ServiceOptions {
             paths,
             db: dir.path().join("data/db"),
-            hold_file: dir.path().join("hold"),
+            hold_file: Some(dir.path().join("hold")),
             idle: Duration::from_secs(5),
             poll: Duration::from_millis(20),
         };
@@ -668,7 +668,7 @@ async fn key_and_held_messages_are_reason_specific() {
     let _task = f.start();
     let o = f.cli(&["config", "show", "--json"]).await;
     assert!(stderr(&o).contains("plug in an enrolled"));
-    std::fs::write(&f.options.hold_file, "").unwrap();
+    std::fs::write(f.options.hold_file.as_ref().unwrap(), "").unwrap();
     let o = f.cli(&["config", "show"]).await;
     assert_eq!(o.status.code(), Some(7));
     assert!(stderr(&o).contains("netman unlock"));

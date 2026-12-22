@@ -2,7 +2,7 @@ use crate::client::Failure;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut result = String::new();
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {

@@ -162,7 +162,12 @@ impl State {
     }
     fn check_hold(&self) -> Result<()> {
         self.check()?;
-        if self.options.hold_file.exists() {
+        if self
+            .options
+            .hold_file
+            .as_ref()
+            .is_some_and(|path| path.exists())
+        {
             return Err(Error::Locked("service held; run netman unlock".into()));
         }
         Ok(())

@@ -24,7 +24,7 @@ const MAX_CONNECTIONS: usize = 64;
 pub struct ServiceOptions {
     pub paths: VaultPaths,
     pub db: PathBuf,
-    pub hold_file: PathBuf,
+    pub hold_file: Option<PathBuf>,
     pub idle: Duration,
     pub poll: Duration,
 }
@@ -361,7 +361,7 @@ mod tests {
             let options = ServiceOptions {
                 paths,
                 db: dir.path().join("data/db"),
-                hold_file: dir.path().join("hold"),
+                hold_file: Some(dir.path().join("hold")),
                 idle: Duration::from_secs(5),
                 poll: Duration::from_millis(10),
             };

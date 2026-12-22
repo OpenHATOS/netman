@@ -76,9 +76,22 @@ impl Config {
                 .message()
                 .strip_prefix("missing field `")
                 .and_then(|field| field.strip_suffix('`'));
+            let unknown = e
+                .message()
+                .strip_prefix("unknown field `")
+                .and_then(|message| message.split_once('`').map(|(field, _)| field))
+                .filter(|field| {
+                    let mut chars = field.chars();
+                    chars
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                });
             let field = fields
                 .iter()
-                .find(|field| Some(**field) == missing || Some(**field) == field_at_line);
+                .find(|field| Some(**field) == missing || Some(**field) == field_at_line)
+                .copied()
+                .or(unknown);
             let location = field.map_or_else(
                 || format!("line {line}"),
                 |field| format!("field {field} at line {line}"),
@@ -269,7 +282,11 @@ auth_header_secret = "otlp-auth"
     #[test]
     fn unknown_keys_are_rejected() {
         let s = SAMPLE.replace("[telemetry]", "api_key = \"x\"\n[telemetry]");
-        assert!(Config::parse(&s).unwrap_err().to_string().contains("line"));
+        let message = Config::parse(&s).unwrap_err().to_string();
+        assert!(
+            message.contains("line") && message.contains("api_key"),
+            "{message}"
+        );
     }
     #[test]
     fn unknown_controller_lists_known_ones() {

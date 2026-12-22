@@ -114,7 +114,7 @@ impl Fixture {
         let options = ServiceOptions {
             paths,
             db: dir.path().join("data/db"),
-            hold_file: dir.path().join("hold"),
+            hold_file: Some(dir.path().join("hold")),
             idle: Duration::from_secs(5),
             poll: Duration::from_millis(20),
         };
@@ -233,7 +233,7 @@ async fn locked_and_idle_exits() {
 #[tokio::test]
 async fn hold_file_refuses_to_unlock() {
     let f = Fixture::new();
-    std::fs::write(&f.options.hold_file, "").unwrap();
+    std::fs::write(f.options.hold_file.as_ref().unwrap(), "").unwrap();
     let task = f.start();
     assert!(error(f.request(read()).await, "locked").contains("netman unlock"));
     ok(f.admin(Admin::Stop).await);

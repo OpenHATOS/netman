@@ -15,10 +15,13 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, IsTerminal, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -50,40 +53,182 @@ fn db_path(root: &ArgMatches, env: &Env) -> Result<PathBuf> {
     }
 }
 
-fn prepare_defaults(root: &ArgMatches, vault: &VaultPaths, db: &Path) -> Result<()> {
-    for (flag, file) in [("config-dir", vault.config.as_path()), ("db", db)] {
-        let dir = file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if root.get_one::<String>(flag).is_none() {
-            paths::create_private_dir(dir)?;
-        } else if !dir.is_dir() {
-            return Err(Error::Config(format!("--{flag} directory must exist")).into());
+// Validate every destination before making directories. Walk missing ancestors
+// to catch a non-directory or a dangling symlink before any writes.
+fn check_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(Error::Config(format!(
+            "{} must be a directory, not a symlink",
+            path.display()
+        ))
+        .into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => check_directory(
+            path.parent()
+                .ok_or_else(|| Error::Config("directory needs a parent".into()))?,
+        ),
+        Err(error) => Err(storage(error).into()),
+    }
+}
+
+fn directory_specs<'a>(
+    root: &ArgMatches,
+    vault: &'a VaultPaths,
+    db: &'a Path,
+) -> Result<[(&'a Path, bool); 2]> {
+    let config = vault
+        .config
+        .parent()
+        .ok_or_else(|| Error::Config("config directory needs a parent".into()))?;
+    let data = db
+        .parent()
+        .ok_or_else(|| Error::Config("database needs a parent".into()))?;
+    Ok([
+        (config, root.get_one::<String>("config-dir").is_none()),
+        (data, root.get_one::<String>("db").is_none()),
+    ])
+}
+
+#[derive(Default)]
+struct Created {
+    files: Vec<(PathBuf, fs::File)>,
+    directories: Vec<(PathBuf, fs::File)>,
+    enable_attempted: bool,
+    unit_attempted: bool,
+}
+
+impl Created {
+    fn directory(&mut self, path: &Path, secure_existing: bool) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                if secure_existing {
+                    paths::create_private_dir(path)?;
+                }
+            }
+            Ok(_) => {
+                return Err(Error::Config(format!(
+                    "{} must be a directory, not a symlink",
+                    path.display()
+                ))
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.directory(
+                    path.parent()
+                        .ok_or_else(|| Error::Config("directory needs a parent".into()))?,
+                    false,
+                )?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(storage)?;
+                let handle = rustix::fs::open(
+                    path,
+                    rustix::fs::OFlags::PATH
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|_| Error::Storage("cannot open created directory".into()))?;
+                self.directories.push((path.to_owned(), handle.into()));
+                paths::create_private_dir(path)?;
+            }
+            Err(error) => return Err(storage(error).into()),
+        }
+        Ok(())
+    }
+
+    fn unit(&mut self, path: PathBuf, text: &str) -> Result<()> {
+        self.unit_attempted = true;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(storage)?;
+        self.files.push((path, file));
+        self.files
+            .last_mut()
+            .expect("installed unit")
+            .1
+            .write_all(text.as_bytes())
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn rollback(self, error: &mut crate::client::Failure) {
+        if self.enable_attempted
+            && let Err(failure) = systemctl(&["disable", "--now", "netman.socket"])
+        {
+            write!(error.message, "; {}", failure.message).expect("writing to String");
+        }
+        for (path, file) in self.files.into_iter().rev() {
+            if remove_owned(&path, &file, false).is_err() {
+                write!(error.message, "; could not remove {}", path.display())
+                    .expect("writing to String");
+            }
+        }
+        if self.unit_attempted
+            && let Err(failure) = systemctl(&["daemon-reload"])
+        {
+            write!(error.message, "; {}", failure.message).expect("writing to String");
+        }
+        for (path, file) in self.directories.into_iter().rev() {
+            if remove_owned(&path, &file, true).is_err() {
+                write!(error.message, "; could not remove {}", path.display())
+                    .expect("writing to String");
+            }
         }
     }
-    Ok(())
+}
+
+fn remove_owned(path: &Path, file: &fs::File, directory: bool) -> io::Result<()> {
+    let created = file.metadata()?;
+    match fs::symlink_metadata(path) {
+        Ok(current) if current.dev() == created.dev() && current.ino() == created.ino() => {
+            if directory {
+                match fs::remove_dir(path) {
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                    other => other,
+                }
+            } else {
+                fs::remove_file(path)
+            }
+        }
+        Ok(_) => Err(io::Error::other("destination replaced")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn run_service(root: &ArgMatches) -> Result<()> {
     let env = Env::process();
     let vault = vault_paths(root, &env)?;
     let db = db_path(root, &env)?;
-    let default_socket = paths::socket_path(&env)?;
+    let default_socket = paths::socket_path(&env);
     let socket = if let Some(socket) = root.get_one::<String>("socket") {
         std::path::absolute(socket).map_err(storage)?
     } else {
-        default_socket.clone()
+        paths::socket_path(&env)?
     };
-    prepare_defaults(root, &vault, &db)?;
+    let directories = directory_specs(root, &vault, &db)?;
+    for (dir, _) in directories {
+        check_directory(dir)?;
+    }
     let listener = lifecycle::listener(&socket)?;
+    let mut created = Created::default();
+    for (dir, secure) in directories {
+        created.directory(dir, secure)?;
+    }
     lifecycle::run(
         listener,
         Arc::new(YubiKeySource),
         ServiceOptions {
             paths: vault,
             db,
-            hold_file: default_socket.with_file_name("locked"),
+            hold_file: default_socket
+                .ok()
+                .map(|path| path.with_file_name("locked")),
             idle: Duration::from_secs(60),
             poll: Duration::from_millis(500),
         },
@@ -130,7 +275,14 @@ fn quote(path: &Path) -> Result<String> {
 
 const SOCKET_UNIT: &str = "[Unit]\nDescription=Netman socket\n\n[Socket]\nListenStream=%t/netman/netman.sock\nSocketMode=0600\nDirectoryMode=0700\n\n[Install]\nWantedBy=sockets.target\n";
 
-fn service_unit(binary: &Path, plugin: &Path, root: &ArgMatches) -> Result<String> {
+fn service_unit(
+    binary: &Path,
+    plugin: &Path,
+    root: &ArgMatches,
+    vault: &VaultPaths,
+    db: &Path,
+    env: &Env,
+) -> Result<String> {
     // Environment does not expand shell variables. Include a standard system PATH.
     let plugin = plugin
         .to_str()
@@ -142,9 +294,23 @@ fn service_unit(binary: &Path, plugin: &Path, root: &ArgMatches) -> Result<Strin
         "PATH={plugin}:/usr/local/bin:/usr/bin:/bin"
     )))?;
     let mut command = format!("{} service run", quote(binary)?.replace('$', "$$"));
-    for flag in ["config-dir", "db"] {
-        if let Some(path) = root.get_one::<String>(flag) {
-            let quoted = quote(&std::path::absolute(path).map_err(storage)?)?.replace('$', "$$");
+    let home = env.get("HOME").unwrap_or_default();
+    let default_env = Env::from_pairs(&[("HOME", &home)]);
+    let config = vault.config.parent().expect("vault parent");
+    for (flag, path, differs) in [
+        (
+            "config-dir",
+            config,
+            paths::config_path(&default_env).as_ref().ok() != Some(&vault.config),
+        ),
+        (
+            "db",
+            db,
+            paths::db_path(&default_env).as_deref().ok() != Some(db),
+        ),
+    ] {
+        if root.get_one::<String>(flag).is_some() || differs {
+            let quoted = quote(path)?.replace('$', "$$");
             write!(command, " --{flag} {quoted}").expect("writing to String");
         }
     }
@@ -154,45 +320,128 @@ fn service_unit(binary: &Path, plugin: &Path, root: &ArgMatches) -> Result<Strin
     ))
 }
 
-fn value(matches: &ArgMatches, name: &str) -> Result<String> {
+struct InitSignals {
+    interrupted: Arc<AtomicBool>,
+    prompting: Arc<AtomicBool>,
+    registrations: Vec<signal_hook::SigId>,
+}
+
+impl InitSignals {
+    fn new() -> Result<Self> {
+        use signal_hook::{
+            consts::{SIGHUP, SIGINT, SIGTERM},
+            flag,
+        };
+        let mut signals = Self {
+            interrupted: Arc::new(AtomicBool::new(false)),
+            prompting: Arc::new(AtomicBool::new(false)),
+            registrations: Vec::new(),
+        };
+        for signal in [SIGINT, SIGTERM, SIGHUP] {
+            signals
+                .registrations
+                .push(flag::register(signal, signals.interrupted.clone()).map_err(storage)?);
+            // Prompting occurs before any writes. An interrupted stdin read
+            // must not wait for another keystroke or the runtime to shut down.
+            signals.registrations.push(
+                flag::register_conditional_shutdown(signal, 1, signals.prompting.clone())
+                    .map_err(storage)?,
+            );
+        }
+        Ok(signals)
+    }
+
+    fn boundary(&self) -> Result<()> {
+        if self.interrupted.load(Ordering::SeqCst) {
+            Err(Error::Storage("init interrupted".into()).into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for InitSignals {
+    fn drop(&mut self) {
+        for registration in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(registration);
+        }
+    }
+}
+
+fn value(matches: &ArgMatches, name: &str, signals: &InitSignals) -> Result<String> {
+    signals.boundary()?;
     if let Some(value) = matches.get_one::<String>(name) {
         return Ok(value.clone());
     }
     if !io::stdin().is_terminal() {
         return Err(Error::Usage(format!("--{name} is required")).into());
     }
+    signals.prompting.store(true, Ordering::SeqCst);
+    signals.boundary()?;
     eprint!("{name}: ");
     io::stderr().flush().map_err(storage)?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer).map_err(storage)?;
+    signals.prompting.store(false, Ordering::SeqCst);
+    signals.boundary()?;
     Ok(answer.trim().to_owned())
 }
 
-fn refuse_existing(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Err(Error::Config("init files already exist".into()).into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(storage(error).into()),
+fn refuse_existing(paths: &[&Path], required: &[&Path]) -> Result<()> {
+    let mut existing = Vec::new();
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Ok(_) => existing.push(*path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage(error).into()),
+        }
     }
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let complete = required.iter().all(|path| existing.contains(path));
+    let names = existing
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let status = if complete {
+        "complete; keep the files and run the remaining setup steps, or remove the named files before retrying init"
+    } else {
+        "incomplete; remove the named files before retrying init, or keep them and complete the remaining setup steps manually"
+    };
+    Err(Error::Config(format!(
+        "init files already exist: {names}; set is {status}"
+    ))
+    .into())
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
-    let status = Command::new("systemctl")
+    let output = Command::new("systemctl")
         .arg("--user")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|_| Error::Storage("cannot run systemctl --user".into()))?;
-    if !status.success() {
-        return Err(Error::Storage(format!("systemctl --user {} failed", args.join(" "))).into());
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason: String = crate::output::clean(stderr.lines().next().unwrap_or_default())
+            .chars()
+            .take(240)
+            .collect();
+        return Err(Error::Storage(format!(
+            "systemctl --user {} failed: {reason}",
+            args.join(" ")
+        ))
+        .into());
     }
     Ok(())
 }
 
-fn initial_config(matches: &ArgMatches) -> Result<String> {
-    let url = value(matches, "url")?;
+fn initial_config(matches: &ArgMatches, signals: &InitSignals) -> Result<String> {
+    let url = value(matches, "url", signals)?;
     let site = matches
         .get_one::<String>("site")
         .map_or("default", String::as_str);
@@ -216,89 +465,141 @@ fn initial_config(matches: &ArgMatches) -> Result<String> {
     Ok(text)
 }
 
+struct Units {
+    socket: PathBuf,
+    service: PathBuf,
+    text: String,
+}
+
+fn install_systemd(created: &mut Created, units: Units, signals: &InitSignals) -> Result<()> {
+    signals.boundary()?;
+    created.unit(units.socket, SOCKET_UNIT)?;
+    signals.boundary()?;
+    created.unit(units.service, &units.text)?;
+    signals.boundary()?;
+    systemctl(&["daemon-reload"])?;
+    signals.boundary()?;
+    created.enable_attempted = true;
+    systemctl(&["enable", "--now", "netman.socket"])?;
+    signals.boundary()
+}
+
+fn check_destinations(
+    vault: &VaultPaths,
+    db: &Path,
+    unit_paths: Option<&(PathBuf, PathBuf)>,
+    install_units: bool,
+) -> Result<()> {
+    let mut required = vec![vault.keys.as_path(), vault.config.as_path()];
+    if install_units {
+        let (socket, service) = unit_paths.expect("unit paths");
+        required.extend([socket.as_path(), service.as_path()]);
+    }
+    let mut destinations = vec![vault.keys.as_path(), vault.config.as_path(), db];
+    if let Some((socket, service)) = unit_paths {
+        destinations.extend([socket.as_path(), service.as_path()]);
+    }
+    refuse_existing(&destinations, &required)
+}
+
 pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value> {
+    let signals = InitSignals::new()?;
+    if root.get_one::<String>("socket").is_some() {
+        return Err(Error::Usage(
+            "init uses the standard socket; --socket is not supported".into(),
+        )
+        .into());
+    }
     let env = Env::process();
     let vault = vault_paths(root, &env)?;
     let db = db_path(root, &env)?;
-    for file in [&vault.keys, &vault.config, &db] {
-        refuse_existing(file)?;
-    }
-    let plugin = plugin_dir()?;
-    let units = if matches.get_flag("no-systemd") {
-        None
-    } else {
-        let unit_dir = paths::config_path(&env)?
-            .parent()
+    let directories = directory_specs(root, &vault, &db)?;
+    let unit_dir = paths::config_path(&env).map(|path| {
+        path.parent()
             .and_then(Path::parent)
             .expect("config root")
-            .join("systemd/user");
-        let socket = unit_dir.join("netman.socket");
-        let service = unit_dir.join("netman.service");
-        refuse_existing(&socket)?;
-        refuse_existing(&service)?;
-        Some((
+            .join("systemd/user")
+    });
+    let install_units = !matches.get_flag("no-systemd");
+    let unit_dir = if install_units {
+        Some(unit_dir?)
+    } else {
+        unit_dir.ok()
+    };
+    let unit_paths = unit_dir
+        .as_ref()
+        .map(|dir| (dir.join("netman.socket"), dir.join("netman.service")));
+    for (dir, _) in directories {
+        check_directory(dir)?;
+    }
+    if install_units {
+        check_directory(unit_dir.as_deref().expect("unit directory"))?;
+    }
+    check_destinations(&vault, &db, unit_paths.as_ref(), install_units)?;
+    signals.boundary()?;
+    let plugin = plugin_dir()?;
+    let units = if install_units {
+        let (socket, service) = unit_paths.expect("unit paths");
+        Some(Units {
             socket,
             service,
-            service_unit(&std::env::current_exe().map_err(storage)?, &plugin, root)?,
-        ))
+            text: service_unit(
+                &std::env::current_exe().map_err(storage)?,
+                &plugin,
+                root,
+                &vault,
+                &db,
+                &env,
+            )?,
+        })
+    } else {
+        None
     };
-    let serial = value(matches, "serial")?
+    let serial = value(matches, "serial", &signals)?
         .parse::<u32>()
         .map_err(|_| Error::Usage("invalid --serial".into()))?;
-    let slot = value(matches, "slot")?
+    let slot = value(matches, "slot", &signals)?
         .parse::<u8>()
         .map_err(|_| Error::Usage("invalid --slot".into()))?;
     if !(1..=20).contains(&slot) {
         return Err(Error::Usage("--slot must be 1 to 20".into()).into());
     }
-    let text = initial_config(matches)?;
-    let key = yubikey::read_slot(serial, slot, "netman").map_err(|_| Error::Config(
-        "no suitable slot; choose an empty slot and run age-plugin-yubikey --generate --type tag --name netman --pin-policy never --touch-policy never".into()
-    ))?;
-    prepare_defaults(root, &vault, &db)?;
-    if let Some((socket, _, _)) = &units {
-        fs::create_dir_all(socket.parent().expect("unit parent")).map_err(storage)?;
-    }
-    Vault::create(&vault, KeyFile { keys: vec![key] }, &text)?;
-    let mut installed = vec![vault.keys, vault.config];
+    let text = initial_config(matches, &signals)?;
+    signals.boundary()?;
+    let key = yubikey::read_slot(serial, slot, "netman").map_err(|error| {
+        let reason = error.to_string();
+        let reason = reason.split("; choose an empty slot").next().unwrap_or(&reason);
+        Error::Config(format!(
+        "{reason}; no suitable slot; choose an empty slot and run age-plugin-yubikey --generate --serial {serial} --slot <EMPTY SLOT> --type tag --name netman --pin-policy never --touch-policy never"
+    )) })?;
+    signals.boundary()?;
+    let mut created = Created::default();
     let result = (|| -> Result<()> {
-        if let Some((socket, service, text)) = units {
-            for (file, text) in [(socket, SOCKET_UNIT), (service, text.as_str())] {
-                let mut handle = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&file)
-                    .map_err(storage)?;
-                installed.push(file);
-                handle.write_all(text.as_bytes()).map_err(storage)?;
-            }
-            systemctl(&["daemon-reload"])?;
-            if let Err(error) = systemctl(&["enable", "--now", "netman.socket"]) {
-                let _ = systemctl(&["disable", "--now", "netman.socket"]);
-                return Err(error);
-            }
+        for (dir, secure) in directories {
+            signals.boundary()?;
+            created.directory(dir, secure)?;
         }
-        Ok(())
+        if install_units {
+            signals.boundary()?;
+            created.directory(unit_dir.as_deref().expect("unit directory"), false)?;
+        }
+        signals.boundary()?;
+        let (keys, config) = Vault::create_with_files(&vault, KeyFile { keys: vec![key] }, &text)?;
+        created
+            .files
+            .extend([(vault.keys.clone(), keys), (vault.config.clone(), config)]);
+        if let Some(units) = units {
+            install_systemd(&mut created, units, &signals)?;
+        }
+        signals.boundary()
     })();
-    if let Err(error) = result {
-        let mut cleanup_failed = false;
-        for file in installed {
-            if let Err(failure) = fs::remove_file(file)
-                && failure.kind() != io::ErrorKind::NotFound
-            {
-                cleanup_failed = true;
-            }
-        }
-        if !matches.get_flag("no-systemd") {
-            let _ = systemctl(&["daemon-reload"]);
-        }
-        if cleanup_failed {
-            return Err(Error::Storage(
-                "init failed and could not remove all files it created".into(),
-            )
-            .into());
-        }
+    if let Err(mut error) = result {
+        created.rollback(&mut error);
         return Err(error);
     }
-    Ok(serde_json::json!({"initialized":true}))
+    Ok(serde_json::json!({
+        "initialized": true,
+        "next_steps": ["netman secret set home-api-key", "netman config check"],
+        "warnings": ["Only one key enrolled; there is no spare. Add a second with netman key add."]
+    }))
 }

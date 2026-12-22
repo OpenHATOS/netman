@@ -80,6 +80,11 @@ fn init_refuses_existing_files() {
         "existing"
     );
     assert!(!config.join("config.toml.age").exists());
+    assert!(
+        stderr(&output).contains("keys.toml")
+            && stderr(&output).contains("incomplete")
+            && stderr(&output).contains("remove")
+    );
 }
 
 #[test]
@@ -89,7 +94,13 @@ fn init_without_a_matching_slot_prints_the_generate_command() {
     let output = f.init();
     assert!(!output.status.success());
     let message = stderr(&output);
-    assert!(message.contains("age-plugin-yubikey --generate --type tag --name netman --pin-policy never --touch-policy never"), "{message}");
+    assert!(
+        message.contains("age-plugin-yubikey --generate")
+            && message.contains("--serial 123")
+            && message.contains("--slot <EMPTY SLOT>")
+            && message.contains("--type tag --name netman --pin-policy never --touch-policy never"),
+        "{message}"
+    );
     assert!(!message.contains("--force"));
     assert!(!f.dir.path().join("netman").exists());
 }
@@ -146,7 +157,18 @@ fn service_uses_activated_socket_and_stops() {
     child
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data);
-    let mut process = Command::new("/usr/bin/python3");
+    let Some(python) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|path| {
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+    }) else {
+        eprintln!("skipping socket activation test: python3 not found in PATH");
+        return;
+    };
+    let mut process = Command::new(python);
     for (key, value) in child.get_envs() {
         process.env(key, value.unwrap());
     }
@@ -176,8 +198,27 @@ os.execv(sys.argv[2], [sys.argv[2], 'service', 'run'])
     while !Path::new(&socket).exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    stop_service(&socket);
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            assert!(!f.dir.path().join("netman/netman.sock").exists());
+            for directory in [config.join("netman"), data.join("netman")] {
+                assert_eq!(
+                    fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("activated service did not exit");
+}
+
+fn stop_service(socket: &Path) {
     // Send a Stop directly so the test does not create a hold file.
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
     let request = netman_core::protocol::WireRequest {
         version: netman_core::protocol::PROTOCOL_VERSION,
         controller: None,
@@ -198,21 +239,6 @@ os.execv(sys.argv[2], [sys.argv[2], 'service', 'run'])
         .read_line(&mut reply)
         .unwrap();
     assert!(reply.contains("stopped"), "{reply}");
-    while std::time::Instant::now() < deadline {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success());
-            assert!(!f.dir.path().join("netman/netman.sock").exists());
-            for directory in [config.join("netman"), data.join("netman")] {
-                assert_eq!(
-                    fs::metadata(directory).unwrap().permissions().mode() & 0o777,
-                    0o700
-                );
-            }
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    panic!("activated service did not exit");
 }
 
 fn successful_plugin(path: &Path) {
@@ -226,7 +252,7 @@ fn successful_plugin(path: &Path) {
 #[test]
 fn unit_files_are_exact() {
     let f = Fixture::new();
-    let plugin = f.dir.path().join("bin with %");
+    let plugin = f.dir.path().join("bin with %$\"\\");
     fs::create_dir(&plugin).unwrap();
     successful_plugin(&plugin.join("age-plugin-yubikey"));
     let log = f.dir.path().join("systemctl.log");
@@ -235,13 +261,19 @@ fn unit_files_are_exact() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SYSTEMCTL_LOG\"\n",
     );
     let path = std::env::join_paths([&plugin, &f.dir.path().to_path_buf()]).unwrap();
-    let binary = f.dir.path().join("netman binary %");
+    let binary = f.dir.path().join("netman binary %$\"\\");
     fs::copy(env!("CARGO_BIN_EXE_netman"), &binary).unwrap();
     let mut cmd = Command::new(&binary);
     for (key, value) in f.cmd().get_envs() {
         cmd.env(key, value.unwrap());
     }
+    let config = f.dir.path().join("config %$\"\\");
+    let db = f.dir.path().join("database %$\"\\").join("db");
     let output = cmd
+        .arg("--config-dir")
+        .arg(&config)
+        .arg("--db")
+        .arg(&db)
         .env("SYSTEMCTL_LOG", &log)
         .env("PATH", path)
         .args([
@@ -266,12 +298,22 @@ fn unit_files_are_exact() {
         "[Unit]\nDescription=Netman socket\n\n[Socket]\nListenStream=%t/netman/netman.sock\nSocketMode=0600\nDirectoryMode=0700\n\n[Install]\nWantedBy=sockets.target\n"
     );
     let exe = fs::canonicalize(&binary).unwrap();
+    let escaped = |path: &Path| {
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    };
+    let exec = |path: &Path| escaped(path).replace('$', "$$");
     assert_eq!(
         fs::read_to_string(units.join("netman.service")).unwrap(),
         format!(
-            "[Unit]\nDescription=Netman service\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=\"{}\" service run\nEnvironment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"\nLimitCORE=0\nNoNewPrivileges=yes\n",
-            exe.display().to_string().replace('%', "%%"),
-            plugin.display().to_string().replace('%', "%%")
+            "[Unit]\nDescription=Netman service\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=\"{}\" service run --config-dir \"{}\" --db \"{}\"\nEnvironment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"\nLimitCORE=0\nNoNewPrivileges=yes\n",
+            exec(&exe),
+            exec(&config),
+            exec(&db),
+            escaped(&plugin)
         )
     );
 }
@@ -303,5 +345,243 @@ fn init_rolls_back_after_systemctl_failure() {
         "systemd/user/netman.service",
     ] {
         assert!(!f.dir.path().join(name).exists(), "{name} remains");
+    }
+}
+
+fn init_args(cmd: &mut Command) -> &mut Command {
+    cmd.args([
+        "init",
+        "--serial",
+        "123",
+        "--slot",
+        "1",
+        "--url",
+        "https://example.invalid",
+    ])
+}
+
+#[test]
+fn init_override_directories_and_next_steps() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    let config = f.dir.path().join("new/config");
+    let data = f.dir.path().join("existing");
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = init_args(&mut f.cmd())
+        .arg("--config-dir")
+        .arg(&config)
+        .arg("--db")
+        .arg(data.join("db"))
+        .args(["--no-systemd", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    for file in ["keys.toml", "config.toml.age"] {
+        assert_eq!(
+            fs::metadata(config.join(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["initialized"], true);
+    assert!(
+        json["next_steps"]
+            .to_string()
+            .contains("netman secret set home-api-key")
+    );
+    assert!(
+        json["next_steps"]
+            .to_string()
+            .contains("netman config check")
+    );
+    assert!(json["warnings"].to_string().contains("netman key add"));
+}
+
+#[test]
+fn invalid_override_does_not_create_other_directories() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    let config = f.dir.path().join("new");
+    let data = f.dir.path().join("bad");
+    std::os::unix::fs::symlink(f.dir.path(), &data).unwrap();
+    for command in ["init", "service"] {
+        let mut cmd = f.cmd();
+        cmd.arg("--config-dir")
+            .arg(&config)
+            .arg("--db")
+            .arg(data.join("db"));
+        if command == "init" {
+            init_args(&mut cmd).arg("--no-systemd");
+        } else {
+            cmd.args(["service", "run"]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert!(!config.exists());
+    }
+}
+
+#[test]
+fn init_refuses_socket_override_and_existing_units() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    let output = init_args(&mut f.cmd())
+        .arg("--socket")
+        .arg(f.dir.path().join("socket"))
+        .arg("--no-systemd")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!f.dir.path().join("netman").exists());
+    let units = f.dir.path().join("systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    for name in ["netman.socket", "netman.service"] {
+        let unit = units.join(name);
+        fs::write(&unit, "existing").unwrap();
+        let output = init_args(&mut f.cmd()).output().unwrap();
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(name));
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "existing");
+        fs::remove_file(unit).unwrap();
+    }
+}
+
+#[test]
+fn init_interrupted_during_systemctl_rolls_back() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    f.stub(
+        "systemctl",
+        "#!/bin/sh\nif [ \"$2\" = enable ]; then kill -TERM \"$PPID\"; fi\n",
+    );
+    let output = init_args(&mut f.cmd()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("interrupt"));
+    assert!(!f.dir.path().join("netman").exists());
+    assert!(!f.dir.path().join("systemd").exists());
+}
+
+#[test]
+fn systemctl_error_includes_clean_first_line() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    f.stub(
+        "systemctl",
+        "#!/bin/sh\nprintf '\x1b[31mfailed to connect\x1b[0m\nsecond line\n' >&2\nexit 1\n",
+    );
+    let output = init_args(&mut f.cmd()).arg("--json").output().unwrap();
+    let message = stderr(&output);
+    assert!(message.contains("failed to connect"), "{message}");
+    assert!(!message.contains("second line") && !message.contains("31m"));
+}
+
+#[test]
+fn service_override_without_runtime() {
+    let f = Fixture::new();
+    let socket = f.dir.path().join("runtime/socket");
+    let config = f.dir.path().join("config");
+    let data = f.dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = ServiceChild(
+        f.cmd()
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["service", "run", "--config-dir"])
+            .arg(&config)
+            .arg("--db")
+            .arg(data.join("db"))
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while (!socket.exists() || !config.exists()) && std::time::Instant::now() < deadline {
+        assert!(child.0.try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(socket.exists());
+    assert_eq!(
+        fs::metadata(config).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(data).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    stop_service(&socket);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("service did not stop");
+}
+
+#[test]
+fn custom_xdg_paths_are_forwarded_to_unit() {
+    for (custom_config, custom_data) in [(true, false), (false, true), (false, false)] {
+        let f = Fixture::new();
+        successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+        f.stub("systemctl", "#!/bin/sh\nexit 0\n");
+        let config = f.dir.path().join(if custom_config {
+            "custom-config"
+        } else {
+            ".config"
+        });
+        let data = f.dir.path().join(if custom_data {
+            "custom-data"
+        } else {
+            ".local/share"
+        });
+        let output = init_args(&mut f.cmd())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = String::from_utf8_lossy(&output.stdout);
+        for command in [
+            "netman secret set home-api-key",
+            "netman config check",
+            "netman key add",
+        ] {
+            assert!(text.contains(command), "{text}");
+        }
+        let unit = fs::read_to_string(config.join("systemd/user/netman.service")).unwrap();
+        assert_eq!(
+            unit.contains(&format!(
+                "--config-dir \"{}\"",
+                config.join("netman").display()
+            )),
+            custom_config,
+            "{unit}"
+        );
+        assert_eq!(
+            unit.contains(&format!(
+                "--db \"{}\"",
+                data.join("netman/netman.db").display()
+            )),
+            custom_data,
+            "{unit}"
+        );
+        assert_eq!(unit.contains("--config-dir"), custom_config);
+        assert_eq!(unit.contains("--db"), custom_data);
     }
 }
