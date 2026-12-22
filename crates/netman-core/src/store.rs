@@ -50,6 +50,16 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String> {
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(storage)
 }
+fn raw_key(key: &DbKey) -> Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(String::with_capacity(67));
+    raw.push_str("x'");
+    for byte in key.0.iter() {
+        write!(&mut *raw, "{byte:02x}").map_err(storage)?;
+    }
+    raw.push('\'');
+    Ok(raw)
+}
+
 impl Store {
     /// Open or initialize an encrypted database.
     /// # Errors
@@ -78,12 +88,24 @@ impl Store {
             }
             Err(error) => return Err(storage(error)),
         }
-        let mut raw = Zeroizing::new(String::with_capacity(67));
-        raw.push_str("x'");
-        for byte in key.0.iter() {
-            write!(&mut *raw, "{byte:02x}").map_err(storage)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match fs::symlink_metadata(&sidecar) {
+                Ok(metadata) if metadata.is_file() => {
+                    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))
+                        .map_err(storage)?;
+                }
+                Ok(_) => {
+                    return Err(Error::Storage(
+                        "database sidecar is not a regular file".into(),
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(storage(error)),
+            }
         }
-        raw.push('\'');
+        let raw = raw_key(key)?;
         let mut conn = Connection::open(path).map_err(storage)?;
         conn.pragma_update(None, "key", &*raw)
             .map_err(|_| Error::Storage("cannot set database key".into()))?;
@@ -116,6 +138,50 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Rotate the encryption key in place.
+    /// # Errors
+    /// Returns an error if the database cannot be exclusively rekeyed.
+    pub fn change_key(&self, new: &DbKey) -> Result<()> {
+        let conn = self.lock()?;
+        let raw = raw_key(new)?;
+        // Leaving WAL mode checkpoints committed pages and removes the old-key WAL.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .map_err(storage)?;
+        if mode != "delete" {
+            return Err(Error::Storage("cannot leave database WAL mode".into()));
+        }
+        let result = conn
+            .pragma_update(None, "rekey", &*raw)
+            .map_err(storage)
+            .and_then(|()| {
+                // SQLCipher can return success even when its internal rekey transaction fails.
+                // Verify the new key using an independent connection before promoting it.
+                let path = conn
+                    .path()
+                    .ok_or_else(|| Error::Storage("database path unavailable".into()))?;
+                let check =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(storage)?;
+                check.pragma_update(None, "key", &*raw).map_err(storage)?;
+                let _: i64 = check
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(storage)?;
+                Ok(())
+            });
+        let journal = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
+            .map_err(storage)
+            .and_then(|mode| {
+                if mode == "wal" {
+                    Ok(())
+                } else {
+                    Err(Error::Storage("cannot restore database WAL mode".into()))
+                }
+            });
+        result.and(journal)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {

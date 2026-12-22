@@ -49,6 +49,8 @@ pub enum Interface {
 pub struct Origin {
     pub interface: Interface,
     pub os_user: String,
+    #[serde(default)]
+    pub pid: u32,
     pub client: Option<String>,
     pub actor: Option<String>,
     pub reason: Option<String>,

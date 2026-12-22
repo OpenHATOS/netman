@@ -40,6 +40,7 @@ fn change() -> NewChange {
         origin: Origin {
             interface: Interface::Cli,
             os_user: "tester".into(),
+            pid: 42,
             client: None,
             actor: None,
             reason: None,
@@ -378,4 +379,103 @@ fn only_unsettled_changes_can_be_finished_with_non_pending_outcomes() {
     store.finish(id, &finish).unwrap();
     assert!(store.finish(id, &finish).is_err());
     assert!(store.finish(id + 1, &finish).is_err());
+}
+
+#[test]
+fn change_key_keeps_records_and_locks_out_the_old_key() {
+    let (dir, store) = setup();
+    let id = store.insert_pending(&change()).unwrap();
+    let new = DbKey::from_bytes([2; 32]);
+    store.change_key(&new).unwrap();
+    assert_eq!(store.change(id).unwrap().unwrap().new, change());
+    let mode: String = store
+        .conn
+        .lock()
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let wal = dir.path().join("db-wal");
+    assert!(!wal.exists() || wal.metadata().unwrap().len() == 0);
+    let copy = tempfile::tempdir().unwrap();
+    for name in ["db", "db-wal"] {
+        let source = dir.path().join(name);
+        if source.exists() {
+            fs::copy(source, copy.path().join(name)).unwrap();
+        }
+    }
+    for path in [dir.path().join("db"), copy.path().join("db")] {
+        assert!(
+            matches!(Store::open(&path, &DbKey::from_bytes([1; 32])), Err(Error::Storage(s)) if s.contains("key"))
+        );
+    }
+    drop(store);
+    for path in [dir.path().join("db"), copy.path().join("db")] {
+        let reopened = Store::open(&path, &new).unwrap();
+        assert_eq!(reopened.change(id).unwrap().unwrap().new, change());
+    }
+}
+
+#[test]
+fn existing_sidecars_become_private_and_keep_committed_data() {
+    let (dir, store) = setup();
+    let id = store.insert_pending(&change()).unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    for name in ["db", "db-wal", "db-shm"] {
+        let path = restored.path().join(name);
+        fs::copy(dir.path().join(name), &path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(restored.path().join("db-wal").metadata().unwrap().len() > 0);
+    let reopened = Store::open(&restored.path().join("db"), &DbKey::from_bytes([1; 32])).unwrap();
+    assert_eq!(reopened.change(id).unwrap().unwrap().new, change());
+    for name in ["db-wal", "db-shm"] {
+        assert_eq!(
+            restored
+                .path()
+                .join(name)
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn sidecar_symlink_is_refused() {
+    let (dir, store) = setup();
+    drop(store);
+    let target = dir.path().join("target");
+    fs::write(&target, b"fixture").unwrap();
+    for name in ["db-wal", "db-shm"] {
+        let sidecar = dir.path().join(name);
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        assert!(
+            matches!(Store::open(&dir.path().join("db"), &DbKey::from_bytes([1; 32])), Err(Error::Storage(message)) if message.contains("sidecar"))
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"fixture");
+        fs::remove_file(&sidecar).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        assert!(
+            matches!(Store::open(&dir.path().join("db"), &DbKey::from_bytes([1; 32])), Err(Error::Storage(message)) if message.contains("sidecar"))
+        );
+        fs::remove_dir(&sidecar).unwrap();
+    }
+}
+
+#[test]
+fn origin_keeps_the_process_id() {
+    let (dir, store) = setup();
+    let mut c = change();
+    c.origin.pid = 12345;
+    let id = store.insert_pending(&c).unwrap();
+    drop(store);
+    let store = Store::open(&dir.path().join("db"), &DbKey::from_bytes([1; 32])).unwrap();
+    assert_eq!(store.change(id).unwrap().unwrap().new.origin.pid, 12345);
+    let mut legacy = serde_json::to_value(&c.origin).unwrap();
+    legacy.as_object_mut().unwrap().remove("pid");
+    assert_eq!(serde_json::from_value::<Origin>(legacy).unwrap().pid, 0);
 }
