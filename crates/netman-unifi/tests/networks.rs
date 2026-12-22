@@ -1014,3 +1014,41 @@ async fn combined_dhcp_rules_skip_untouched_and_missing_values() {
     current.settings.remove("ip_subnet");
     adapter.validate_update(&current, &start).unwrap();
 }
+
+#[tokio::test]
+async fn reversal_can_clear_dhcp_endpoint_but_user_input_cannot() {
+    let server = MockServer::start().await;
+    let adapter = adapter(&server);
+    let current = current();
+    for value in [Value::Null, json!("")] {
+        let patch = settings(json!({"dhcpd_start":value}));
+        assert!(
+            adapter
+                .settings_from_inputs(
+                    Kind::Networks,
+                    Verb::Update,
+                    &settings(json!({"dhcp_start":value}))
+                )
+                .is_err()
+        );
+        adapter.validate_update(&current, &patch).unwrap();
+        write(
+            &server,
+            "PUT",
+            &format!("{LEGACY}/internal-42"),
+            json!(patch),
+            ok(),
+        )
+        .await;
+        adapter.update(&current, &patch).await.unwrap();
+    }
+    assert!(
+        adapter
+            .settings_from_inputs(
+                Kind::Networks,
+                Verb::Update,
+                &settings(json!({"dhcp_start":"invalid"}))
+            )
+            .is_err()
+    );
+}

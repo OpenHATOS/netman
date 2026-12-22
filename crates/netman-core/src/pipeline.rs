@@ -382,7 +382,7 @@ impl Engine {
         let mut result = SettleResult::default();
         for c in self
             .store
-            .unsettled(&self.scope.controller)?
+            .unsettled_for_settlement(&self.scope.controller)?
             .into_iter()
             .rev()
             .filter(|c| c.new.scope == self.scope && self.matches_address(&c.new))
@@ -924,7 +924,8 @@ impl Engine {
         } else {
             vec![]
         };
-        let id = self.store.insert_pending(&c)?;
+        let writer = self.store.insert_live_pending(&c)?;
+        let id = writer.id;
         sent_id.store(id, std::sync::atomic::Ordering::Relaxed);
         let sent = match c.action {
             Action::Create => self.adapter.create(c.kind, &c.requested).await.map(Some),

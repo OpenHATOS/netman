@@ -692,3 +692,55 @@ fn version_one_history_and_expected_state_survive_address_migration() {
         Some(settings)
     );
 }
+
+#[test]
+fn legacy_original_is_undone_at_any_address() {
+    let (_dir, store) = setup();
+    let mut c = change();
+    let id = success(&store, &c, Some(resource("a", json!({"vlan":30}))), vec![]);
+    c.address = Some("https://first.invalid".into());
+    c.undoes = Some(id);
+    let undo_id = success(&store, &c, Some(resource("a", json!({"vlan":20}))), vec![]);
+    let address = Some("https://second.invalid");
+    assert_eq!(
+        store.undone_by(&c.scope, address, id).unwrap(),
+        Some(undo_id)
+    );
+    assert_eq!(
+        store.undone_ids(&c.scope, address, &[id]).unwrap(),
+        std::collections::HashSet::from([id])
+    );
+    c.undoes = None;
+    let scoped = success(&store, &c, Some(resource("a", json!({"vlan":30}))), vec![]);
+    c.undoes = Some(scoped);
+    success(&store, &c, Some(resource("a", json!({"vlan":20}))), vec![]);
+    assert_eq!(store.undone_by(&c.scope, address, scoped).unwrap(), None);
+    assert!(
+        store
+            .undone_ids(&c.scope, address, &[scoped])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn undo_delete_consumes_legacy_expected_row() {
+    let (_dir, store) = setup();
+    let mut c = change();
+    c.action = Action::Delete;
+    let id = success(&store, &c, None, vec![]);
+    let legacy = store.expected(&c.scope, c.kind, "a").unwrap().unwrap();
+    c.action = Action::Create;
+    c.address = Some("https://first.invalid".into());
+    c.undoes = Some(id);
+    success(&store, &c, Some(resource("b", json!({"vlan":30}))), vec![]);
+    assert!(store.expected(&c.scope, c.kind, "a").unwrap().is_none());
+    assert_eq!(
+        store
+            .expected_at(&c.scope, c.address.as_deref(), c.kind, "b")
+            .unwrap()
+            .unwrap()
+            .netman_id,
+        legacy.netman_id
+    );
+}

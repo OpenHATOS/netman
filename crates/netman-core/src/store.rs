@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::Connection;
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::ErrorKind,
@@ -39,6 +40,7 @@ impl DbKey {
 }
 pub struct Store {
     conn: Mutex<Connection>,
+    live_writers: Mutex<HashSet<i64>>,
 }
 
 fn storage(error: impl std::error::Error + 'static) -> Error {
@@ -175,6 +177,7 @@ impl Store {
         tx.commit().map_err(storage)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            live_writers: Mutex::new(HashSet::new()),
         })
     }
 

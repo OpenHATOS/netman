@@ -227,12 +227,24 @@ fn list(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec
     })
     .collect()
 }
+pub(crate) struct LiveWriter<'a> {
+    store: &'a Store,
+    pub(crate) id: i64,
+}
+impl Drop for LiveWriter<'_> {
+    fn drop(&mut self) {
+        self.store.live_writers.lock().unwrap().remove(&self.id);
+    }
+}
+
 pub(super) const UNDONE_IDS_SQL: &str =
     "SELECT DISTINCT json_extract(record, '$.new.undoes') FROM changes
     WHERE controller=?1 AND outcome='succeeded'
       AND json_extract(record, '$.new.scope.site')=?2
       AND json_extract(record, '$.new.undoes') IN (SELECT value FROM json_each(?3))
-      AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)";
+      AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4
+        OR (SELECT json_extract(original.record, '$.new.address') FROM changes original
+            WHERE original.id=json_extract(changes.record, '$.new.undoes')) IS NULL)";
 
 impl Store {
     /// Persist a pending change.
@@ -241,6 +253,22 @@ impl Store {
     pub fn insert_pending(&self, c: &NewChange) -> Result<i64> {
         insert(&*self.lock()?, &pending(c))
     }
+    pub(crate) fn insert_live_pending(&self, c: &NewChange) -> Result<LiveWriter<'_>> {
+        // Hold the same lock used by settlement until the row is registered.
+        let mut writers = self.live_writers.lock().unwrap();
+        let conn = self.lock()?;
+        let id = insert(&conn, &pending(c))?;
+        writers.insert(id);
+        Ok(LiveWriter { store: self, id })
+    }
+
+    pub(crate) fn unsettled_for_settlement(&self, controller: &str) -> Result<Vec<Change>> {
+        let writers = self.live_writers.lock().unwrap();
+        let mut changes = self.unsettled(controller)?;
+        changes.retain(|change| !writers.contains(&change.id));
+        Ok(changes)
+    }
+
     /// Settle a change and update expected state atomically.
     /// # Errors
     /// Returns an error if the change is missing, invalid or storage fails.
@@ -339,7 +367,9 @@ impl Store {
                 "SELECT id FROM changes WHERE controller=?1 AND outcome='succeeded'
              AND json_extract(record, '$.new.scope.site')=?2
              AND json_extract(record, '$.new.undoes')=?3
-             AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4) ORDER BY id DESC LIMIT 1",
+             AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4
+        OR (SELECT json_extract(original.record, '$.new.address') FROM changes original
+            WHERE original.id=json_extract(changes.record, '$.new.undoes')) IS NULL) ORDER BY id DESC LIMIT 1",
                 params![scope.controller, scope.site, id, address],
                 |row| row.get(0),
             )

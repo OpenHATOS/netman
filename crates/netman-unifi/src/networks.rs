@@ -129,7 +129,13 @@ fn validate(patch: &Settings) -> Result<()> {
 }
 
 pub fn validate_update(current: &Resource, patch: &Settings) -> Result<()> {
-    validate(patch)?;
+    // User input is validated separately; undo may restore an unset value.
+    let present = patch
+        .iter()
+        .filter(|(_, value)| !value.is_null() && value.as_str() != Some(""))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    validate(&present)?;
     for fields in [
         ["dhcpd_start", "dhcpd_stop"],
         ["ip_subnet", "dhcpd_start"],

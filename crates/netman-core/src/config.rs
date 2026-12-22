@@ -39,6 +39,16 @@ fn default_site() -> String {
 fn valid_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
 }
+/// Canonical controller base address, excluding query and fragment.
+#[must_use]
+pub fn controller_address(url: &Url) -> String {
+    format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path().trim_end_matches('/')
+    )
+}
+
 impl ControllerConfig {
     /// Require encrypted transport for remote API credentials.
     /// # Errors
@@ -345,5 +355,18 @@ auth_header_secret = "otlp-auth"
         let c = Config::parse(SAMPLE).unwrap();
         assert_eq!(c.controller(None).unwrap().1.api_key_secret, "home-api-key");
         assert_eq!(c.telemetry.unwrap().auth_header_secret, "otlp-auth");
+    }
+}
+
+#[cfg(test)]
+mod address_regression {
+    use super::*;
+
+    #[test]
+    fn controller_address_keeps_base_path() {
+        let address = |s: &str| controller_address(&Url::parse(s).unwrap());
+        assert_eq!(address("https://h/a/?q=x#f"), "https://h/a");
+        assert_ne!(address("https://h/a"), address("https://h/b"));
+        assert_eq!(address("https://h"), address("https://h/"));
     }
 }

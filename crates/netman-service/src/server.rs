@@ -507,8 +507,9 @@ impl State {
         self.check_hold()?;
         let session = guard.as_mut().ok_or_else(locked)?;
         let (name, config) = session.vault.config().controller(controller)?;
+        let address = netman_core::config::controller_address(&config.url);
         if let Some((url, site)) = expected
-            && (config.url.as_str() != url || config.site != site)
+            && (address != url || config.site != site)
         {
             return Err(Error::Conflict {
                 fields: vec![format!(
@@ -521,7 +522,7 @@ impl State {
             return Ok(Execution {
                 engine: engine.clone(),
                 controller: name.into(),
-                url: config.url.to_string(),
+                url: address,
                 site: config.site.clone(),
                 secrets: self.secrets(),
                 gate,
@@ -555,7 +556,7 @@ impl State {
                 adapter,
                 session.store.clone(),
             )
-            .with_address(config.url.origin().ascii_serialization()),
+            .with_address(address.clone()),
         );
         {
             let mut engines = self.drain_engines.lock().unwrap();
@@ -566,7 +567,7 @@ impl State {
         Ok(Execution {
             engine,
             controller: name.into(),
-            url: config.url.to_string(),
+            url: address,
             site: config.site.clone(),
             secrets: self.secrets(),
             gate,

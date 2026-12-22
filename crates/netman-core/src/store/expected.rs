@@ -23,15 +23,18 @@ fn read(
     address: Option<&str>,
     kind: Kind,
     vendor_id: &str,
-) -> Result<Option<Expected>> {
-    let row = conn.query_row("SELECT netman_id,settings FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4 AND address IN (?5, '') ORDER BY address DESC LIMIT 1",
-        params![scope.controller, scope.site, kind.as_str(), vendor_id, address.unwrap_or_default()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional().map_err(storage)?;
-    row.map(|(netman_id, settings)| {
-        Ok(Expected {
-            netman_id,
-            vendor_id: vendor_id.into(),
-            settings: settings.as_deref().map(decode).transpose()?,
-        })
+) -> Result<Option<(Expected, String)>> {
+    let row = conn.query_row("SELECT netman_id,settings,address FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4 AND address IN (?5, '') ORDER BY address DESC LIMIT 1",
+        params![scope.controller, scope.site, kind.as_str(), vendor_id, address.unwrap_or_default()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?))).optional().map_err(storage)?;
+    row.map(|(netman_id, settings, address)| {
+        Ok((
+            Expected {
+                netman_id,
+                vendor_id: vendor_id.into(),
+                settings: settings.as_deref().map(decode).transpose()?,
+            },
+            address,
+        ))
     })
     .transpose()
 }
@@ -68,15 +71,16 @@ fn prior(conn: &Connection, c: &Change, id: &str) -> Result<Option<Expected>> {
         && old.new.kind == kind
     {
         let old_id = vendor_id(&old)?;
-        if let Some(expected) = read(conn, scope, c.new.address.as_deref(), kind, old_id)?
+        if let Some((expected, address)) =
+            read(conn, scope, c.new.address.as_deref(), kind, old_id)?
             && expected.settings.is_none()
         {
             conn.execute("DELETE FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4 AND address=?5",
-                params![scope.controller, scope.site, kind.as_str(), old_id, c.new.address.as_deref().unwrap_or_default()]).map_err(storage)?;
+                params![scope.controller, scope.site, kind.as_str(), old_id, address]).map_err(storage)?;
             return Ok(Some(expected));
         }
     }
-    read(conn, scope, c.new.address.as_deref(), kind, id)
+    Ok(read(conn, scope, c.new.address.as_deref(), kind, id)?.map(|(expected, _)| expected))
 }
 fn record(
     conn: &Connection,
@@ -152,7 +156,7 @@ pub(super) fn state_only(
         c.new.kind,
         &id,
     )?;
-    record(conn, c, id, old, settings)
+    record(conn, c, id, old.map(|(expected, _)| expected), settings)
 }
 impl Store {
     /// Read the expected state for a resource.
@@ -168,6 +172,6 @@ impl Store {
         kind: Kind,
         vendor_id: &str,
     ) -> Result<Option<Expected>> {
-        read(&*self.lock()?, s, address, kind, vendor_id)
+        Ok(read(&*self.lock()?, s, address, kind, vendor_id)?.map(|(expected, _)| expected))
     }
 }

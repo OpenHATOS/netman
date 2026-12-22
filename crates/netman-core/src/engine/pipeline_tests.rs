@@ -1954,3 +1954,29 @@ async fn other_address_pending_and_expected_state_are_isolated() {
         30
     );
 }
+
+#[tokio::test]
+async fn fresh_engine_history_leaves_live_create_pending() {
+    let (e, f, _dir) = setup();
+    let other =
+        Engine::new(e.scope.clone(), f.clone(), e.store.clone()).with_settle_delay(Duration::ZERO);
+    let (entered, release) = f.pause_next_write();
+    let worker = e.clone();
+    let task = tokio::spawn(async move {
+        let mut i = intent(json!({"name":"Beta"}));
+        i.action = Action::Create;
+        i.target = None;
+        worker.change(i, &ChangeOptions::default(), origin()).await
+    });
+    entered.notified().await;
+    let _ = other.change_list().await.unwrap();
+    let pending = row(&e).finish.outcome;
+    release.notify_one();
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(pending, Outcome::Pending);
+    assert_eq!(result.status, Status::Changed);
+    let record = row(&e);
+    assert_eq!(record.finish.outcome, Outcome::Succeeded);
+    assert_eq!(record.new.vendor_id, result.resource_id);
+    assert_eq!(record.finish.after.unwrap().name, "Beta");
+}

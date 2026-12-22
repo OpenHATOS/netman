@@ -113,7 +113,7 @@ impl Fixture {
             db: dir.path().join("data/db"),
             hold_file: Some(dir.path().join("hold")),
             idle: Duration::from_secs(5),
-            poll: Duration::from_millis(20),
+            poll: Duration::from_millis(500),
         };
         let source = Arc::new(Software {
             identity,
@@ -1072,10 +1072,7 @@ fn write_fixture() -> (
         model::{Kind, Resource},
         testing::FakeAdapter,
     };
-    let mut f = Fixture::new();
-    // These tests exercise writes, not key removal. Use the production poll
-    // interval so parallel test scheduling does not trip the presence deadline.
-    f.options.poll = Duration::from_millis(500);
+    let f = Fixture::new();
     let adapter = Arc::new(FakeAdapter::new(vec![Resource {
         kind: Kind::Networks,
         id: "guest".into(),
