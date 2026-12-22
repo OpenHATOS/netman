@@ -1669,3 +1669,21 @@ async fn write_output_cleans_network_names() {
         "changed  networks/Guest  vlan: 20 → 30\nlogged   chg_0001\n"
     );
 }
+
+#[path = "support/live.rs"]
+mod live;
+
+#[tokio::test]
+async fn live_sequence_mock_console() {
+    let (f, adapter, _task) = write_fixture();
+    let socket = f.socket();
+    tokio::task::spawn_blocking(move || live::run_socket(&socket))
+        .await
+        .unwrap();
+    let calls = adapter.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|c| *c == "create").count(), 2);
+    assert_eq!(calls.iter().filter(|c| *c == "delete").count(), 2);
+}
+
+#[path = "support/live_mock.rs"]
+mod live_mock;
