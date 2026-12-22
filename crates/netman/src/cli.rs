@@ -139,6 +139,7 @@ pub fn command() -> Command {
             .subcommand_required(true)
             .subcommand(Command::new("run")),
     )
+    .subcommand(Command::new("mcp"))
     .subcommand(Command::new("status"))
     .subcommand(
         Command::new("lock")
@@ -259,6 +260,19 @@ fn admin(path: &[&str], m: &ArgMatches) -> Result<Admin> {
 #[allow(clippy::needless_pass_by_value)] // Passed to map_err.
 fn io_error(_: io::Error) -> Error {
     Error::Storage("local file or terminal operation failed".into())
+}
+
+pub async fn run_mcp(root: &ArgMatches) -> Result<()> {
+    let env = Env::process();
+    let socket =
+        string(root, "socket").map_or_else(|| socket_path(&env), |s| Ok(PathBuf::from(s)))?;
+    let controller = string(root, "controller");
+    let result = if root.value_source("actor") == Some(clap::parser::ValueSource::CommandLine) {
+        crate::mcp::serve_with_actor(socket, controller, string(root, "actor")).await
+    } else {
+        crate::mcp::serve(socket, controller).await
+    };
+    result.map_err(|_| Error::Storage("MCP server failed".into()).into())
 }
 
 pub async fn run(root: &ArgMatches) -> Result<Value> {

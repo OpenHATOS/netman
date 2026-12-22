@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = "1"
+rmcp.workspace = true
 netman-core = { path = "../netman-core" }
 netman-service = { path = "../netman-service" }
 toml.workspace = true

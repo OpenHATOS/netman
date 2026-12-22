@@ -61,7 +61,10 @@ pub async fn call(socket: &Path, req: &WireRequest) -> Result<Value> {
         .read_until(b'\n', &mut response)
         .await
         .map_err(transport)?;
-    if response.len() > MAX_MESSAGE + 1 || !response.ends_with(b"\n") {
+    if response.len() > MAX_MESSAGE + usize::from(response.ends_with(b"\n")) {
+        return Err(Error::Usage("response exceeds 4 MiB".into()).into());
+    }
+    if !response.ends_with(b"\n") {
         return Err(Error::Storage("invalid service response; restart the service".into()).into());
     }
     let value: Value = serde_json::from_slice(&response).map_err(|_| incompatible())?;

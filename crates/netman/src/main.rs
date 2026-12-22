@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod edit;
+mod mcp;
 mod output;
 mod setup;
 
@@ -10,6 +11,9 @@ use std::process::ExitCode;
 async fn main() -> ExitCode {
     let matches = cli::command().get_matches();
     let json = matches.get_flag("json");
+    if matches.subcommand_name() == Some("mcp") {
+        finish_service(cli::run_mcp(&matches).await, json);
+    }
     if matches.subcommand_name() == Some("service") {
         finish_service(setup::run_service(&matches).await, json);
     }
