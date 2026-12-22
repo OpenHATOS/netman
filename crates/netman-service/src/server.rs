@@ -6,7 +6,7 @@ use crate::{
 };
 use netman_core::{
     catalog::{self, OpClass, Operation},
-    engine::{Engine, Request},
+    engine::{ChangeDrain, Engine, Request},
     error::{Error, Result},
     protocol::{Admin, Body, MAX_MESSAGE, PROTOCOL_VERSION, WireRequest, WireResponse},
     store::{Origin, Scope, Store},
@@ -101,6 +101,7 @@ pub(crate) struct State {
     pub options: ServiceOptions,
     source: Arc<dyn KeySource>,
     session: Mutex<Option<Session>>,
+    drain_engines: Mutex<Vec<std::sync::Weak<ChangeDrain>>>,
     session_gate: Arc<AsyncMutex<()>>,
     pub presence: Mutex<Option<Arc<dyn Presence>>>,
     pub closing: watch::Sender<bool>,
@@ -117,7 +118,7 @@ pub(crate) struct State {
     #[cfg(test)]
     pub before_admin: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
-    pub executor: Option<TestExecutor>,
+    pub adapter: Option<Arc<netman_core::testing::FakeAdapter>>,
 }
 
 impl State {
@@ -126,6 +127,7 @@ impl State {
             options,
             source,
             session: Mutex::new(None),
+            drain_engines: Mutex::new(Vec::new()),
             session_gate: Arc::new(AsyncMutex::new(())),
             presence: Mutex::new(None),
             closing: watch::channel(false).0,
@@ -142,12 +144,35 @@ impl State {
             #[cfg(test)]
             before_admin: None,
             #[cfg(test)]
-            executor: None,
+            adapter: None,
         }
     }
     pub fn close(&self) {
         self.blocking.close();
+        let engines = self.drain_engines.lock().unwrap();
+        for engine in engines.iter().filter_map(std::sync::Weak::upgrade) {
+            engine.stop_accepting();
+        }
         self.closing.send_replace(true);
+    }
+    pub(crate) async fn finish_current(&self, limit: Duration) -> bool {
+        let engines: Vec<_> = self
+            .drain_engines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let deadline = tokio::time::Instant::now() + limit;
+        for engine in engines {
+            if !engine
+                .finish_current(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .await
+            {
+                return false;
+            }
+        }
+        true
     }
     fn fail(&self) {
         self.failed.send_replace(true);
@@ -181,6 +206,7 @@ impl State {
         // The lifecycle only calls this after all blocking workers and
         // connection tasks have ended.
         drop(self.session.lock().unwrap().take());
+        self.drain_engines.lock().unwrap().clear();
         self.secrets.lock().unwrap().clear();
         drop(self.presence.lock().unwrap().take());
         self.unlocked.store(false, Ordering::SeqCst);
@@ -261,6 +287,37 @@ impl State {
         });
         self.refresh_status(session.as_ref().map(|s| &s.vault));
         self.unlocked.store(true, Ordering::SeqCst);
+        let controllers: Vec<_> = session
+            .as_ref()
+            .unwrap()
+            .vault
+            .config()
+            .controllers
+            .keys()
+            .filter(|name| {
+                session
+                    .as_ref()
+                    .unwrap()
+                    .store
+                    .unsettled(name)
+                    .is_ok_and(|rows| !rows.is_empty())
+            })
+            .cloned()
+            .collect();
+        drop(session);
+        for controller in controllers {
+            if let Ok(execution) = self.engine(Some(&controller)) {
+                let engine = execution.engine;
+                let mut closing = self.closing.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = closing.wait_for(|value| *value) => {}
+                        _ = tokio::time::timeout(Duration::from_secs(30), engine.settle()) => {}
+                    }
+                });
+            }
+        }
         Ok(())
     }
 
@@ -363,15 +420,30 @@ impl State {
             });
         }
         let key = session.vault.secret(&config.api_key_secret)?;
-        let adapter = UnifiAdapter::connect(config, key)?;
+        let adapter: Arc<dyn netman_core::adapter::Adapter> = {
+            #[cfg(test)]
+            if let Some(adapter) = &self.adapter {
+                adapter.clone()
+            } else {
+                Arc::new(UnifiAdapter::connect(config, key)?)
+            }
+            #[cfg(not(test))]
+            Arc::new(UnifiAdapter::connect(config, key)?)
+        };
         let engine = Arc::new(Engine::new(
             Scope {
                 controller: name.into(),
                 site: config.site.clone(),
             },
-            Arc::new(adapter),
+            adapter,
             session.store.clone(),
         ));
+        {
+            let mut engines = self.drain_engines.lock().unwrap();
+            self.check()?;
+            engines.retain(|handle| handle.strong_count() != 0);
+            engines.push(Arc::downgrade(&engine.drain_handle()));
+        }
         session.engines.insert(name.into(), engine.clone());
         Ok(Execution {
             engine,
@@ -404,16 +476,6 @@ struct Execution {
     store: Arc<Store>,
 }
 
-#[cfg(test)]
-pub(crate) type TestExecutor = Arc<
-    dyn Fn(
-            Arc<Store>,
-            Request,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>
-        + Send
-        + Sync,
->;
-
 struct Active<'a>(&'a State);
 impl Drop for Active<'_> {
     fn drop(&mut self) {
@@ -429,10 +491,25 @@ async fn execute(
     request: Request,
 ) -> Result<Value> {
     #[cfg(test)]
-    if op.class == OpClass::Config
-        && let Some(executor) = &state.executor
-    {
-        return executor(execution.store, request).await;
+    if op.class == OpClass::Config && state.adapter.is_some() {
+        use netman_core::{pipeline::Intent, store::Action};
+        let intent = Intent {
+            operation: op.tool_name(),
+            action: Action::Create,
+            kind: op.kind.unwrap(),
+            target: None,
+            patch: request.inputs.clone(),
+            inputs: json!(request.inputs),
+            undoes: None,
+        };
+        return netman_core::testing::test_change(
+            &execution.engine,
+            intent,
+            &request.options,
+            request.origin,
+        )
+        .await
+        .map(|result| json!(result));
     }
     let engine = execution.engine;
     if matches!(

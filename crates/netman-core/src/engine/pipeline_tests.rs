@@ -327,7 +327,7 @@ async fn unknown_path_warns_and_proceeds() {
 async fn second_writer_waits_then_times_out() {
     let (e, f, _dir) = setup();
     let e = e.with_change_wait(Duration::from_millis(50));
-    let _lock = e.change_lock.lock().await;
+    let _lock = e.drain.lock.lock().await;
     assert!(matches!(
         change(&e, json!({"vlan":30})).await,
         Err(Error::LockTimeout { .. })
@@ -857,4 +857,167 @@ async fn delayed_settle_updates_all_requested_keys_in_tracked_expected_state() {
         Vec::<crate::diff::FieldChange>::new()
     );
     assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn key_removed_mid_change_finishes_and_records() {
+    let (e, f, _dir) = setup();
+    let (entered, release) = f.pause_next_write();
+    let operation = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":30})).await }
+    });
+    entered.notified().await;
+    e.stop_accepting();
+    assert!(!e.finish_current(Duration::from_millis(10)).await);
+    release.notify_one();
+    assert_eq!(operation.await.unwrap().unwrap().status, Status::Changed);
+    assert!(e.finish_current(Duration::from_secs(1)).await);
+    assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_caller_does_not_cancel_a_change() {
+    let (e, f, _dir) = setup();
+    let (entered, release) = f.pause_readback();
+    let operation = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":30})).await }
+    });
+    entered.notified().await;
+    operation.abort();
+    assert!(operation.await.unwrap_err().is_cancelled());
+    f.replace_settings("a", settings(json!({"vlan":40,"upnp":true})));
+    release.notify_one();
+    assert!(e.finish_current(Duration::from_secs(1)).await);
+    assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+    assert_eq!(row(&e).finish.after.unwrap().settings["vlan"], 40);
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn key_removed_refuses_queued_changes() {
+    let (e, f, _dir) = setup();
+    let (entered, release) = f.pause_next_write();
+    let first = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":30})).await }
+    });
+    entered.notified().await;
+    let second = tokio::spawn({
+        let e = e.clone();
+        async move { change(&e, json!({"vlan":40})).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished());
+    e.stop_accepting();
+    assert!(matches!(second.await.unwrap(), Err(Error::Locked(_))));
+    release.notify_one();
+    first.await.unwrap().unwrap();
+    assert!(matches!(
+        change(&e, json!({"vlan":50})).await,
+        Err(Error::Locked(_))
+    ));
+    assert_eq!(writes(&f), 1);
+    assert!(e.store.change(2).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn volatile_only_array_element_refuses_patch() {
+    let (e, f, _dir) = setup();
+    assert!(
+        matches!(change(&e,json!({"entries":[{"name":"keep"},{"stat_rx":1}]})).await,Err(Error::Usage(message)) if message.contains("stat_rx"))
+    );
+    assert_eq!(writes(&f), 0);
+    assert!(e.store.change(1).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn history_reads_settle_and_clear_send_error() {
+    for tool in ["changes_list", "changes_show"] {
+        let (e, f, _dir) = setup();
+        f.apply_then_fail(failure(Delivery::Unknown));
+        f.offline_after_write();
+        assert!(matches!(
+            change(&e, json!({"vlan":30})).await,
+            Err(Error::OutcomeUnknown { .. })
+        ));
+        assert!(row(&e).finish.error.is_some());
+        f.go_online();
+        let inputs = if tool == "changes_show" {
+            json!({"target":"chg_0001"})
+        } else {
+            json!({})
+        };
+        e.execute(
+            crate::catalog::find(tool).unwrap(),
+            Request {
+                inputs: settings(inputs),
+                options: ChangeOptions::default(),
+                origin: origin(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+        assert!(row(&e).finish.error.is_none());
+        assert_eq!(writes(&f), 1);
+    }
+}
+
+#[tokio::test]
+async fn history_reads_stay_available_when_settling_is_busy_or_offline() {
+    let (e, f, _dir) = setup();
+    e.store.insert_pending(&seed(&e)).unwrap();
+    let lock = e.drain.lock.lock().await;
+    for tool in ["changes_list", "changes_show"] {
+        let inputs = if tool == "changes_show" {
+            json!({"target":"chg_0001"})
+        } else {
+            json!({})
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            e.execute(
+                crate::catalog::find(tool).unwrap(),
+                Request {
+                    inputs: settings(inputs),
+                    options: ChangeOptions::default(),
+                    origin: origin(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    drop(lock);
+    f.go_offline();
+    for tool in ["changes_list", "changes_show"] {
+        let inputs = if tool == "changes_show" {
+            json!({"target":"chg_0001"})
+        } else {
+            json!({})
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            e.execute(
+                crate::catalog::find(tool).unwrap(),
+                Request {
+                    inputs: settings(inputs),
+                    options: ChangeOptions::default(),
+                    origin: origin(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    assert!(matches!(
+        row(&e).finish.outcome,
+        Outcome::Pending | Outcome::Unknown
+    ));
+    assert_eq!(writes(&f), 0);
 }

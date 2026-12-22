@@ -9,14 +9,32 @@ use crate::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
+#[derive(Clone)]
 pub struct Engine {
     pub(crate) scope: Scope,
     pub(crate) adapter: Arc<dyn Adapter>,
     pub(crate) store: Arc<Store>,
-    // Used by the change pipeline in Task 10.
-    pub(crate) change_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) drain: Arc<ChangeDrain>,
     pub(crate) change_wait: Duration,
     pub(crate) settle_delay: Duration,
+}
+
+/// Shutdown coordination independent of the adapter and encrypted store.
+pub struct ChangeDrain {
+    pub(crate) lock: tokio::sync::Mutex<()>,
+    pub(crate) accepting: tokio::sync::watch::Sender<bool>,
+}
+
+impl ChangeDrain {
+    /// Refuse new and queued changes.
+    pub fn stop_accepting(&self) {
+        self.accepting.send_replace(false);
+    }
+
+    /// Wait for the current change to complete, up to the supplied limit.
+    pub async fn finish_current(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.lock.lock()).await.is_ok()
+    }
 }
 
 pub struct Request {
@@ -25,7 +43,7 @@ pub struct Request {
     pub origin: Origin,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChangeOptions {
     pub dry_run: bool,
     pub force: bool,
@@ -39,10 +57,18 @@ impl Engine {
             scope,
             adapter,
             store,
-            change_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain: Arc::new(ChangeDrain {
+                lock: tokio::sync::Mutex::new(()),
+                accepting: tokio::sync::watch::channel(true).0,
+            }),
             change_wait: Duration::from_secs(30),
             settle_delay: Duration::from_secs(10),
         }
+    }
+
+    #[must_use]
+    pub fn drain_handle(&self) -> Arc<ChangeDrain> {
+        self.drain.clone()
     }
 
     #[must_use]
@@ -127,6 +153,7 @@ impl Engine {
                 Ok(json!(info))
             }
             Verb::ChangeList => {
+                self.try_settle().await;
                 let changes = self.store.changes(&ChangeFilter {
                     scope: Some(self.scope.clone()),
                     limit: 100,
@@ -139,6 +166,7 @@ impl Engine {
             }
             Verb::ChangeShow => {
                 let id = parse_id(target(&req.inputs)?)?;
+                self.try_settle().await;
                 let change = self
                     .store
                     .change(id)?

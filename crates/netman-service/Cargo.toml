@@ -29,5 +29,6 @@ listenfd = "1"
 uzers = "0.12"
 
 [dev-dependencies]
+netman-core = { path = "../netman-core", features = ["testing"] }
 wiremock.workspace = true
 rusqlite.workspace = true

@@ -172,39 +172,39 @@ fn clean_resource(mut resource: Resource, schema: &KindSchema) -> Resource {
         .map(|s| redact::without_volatile(s, schema));
     resource
 }
-fn clean_patch(value: Value, schema: &KindSchema, removed: &mut Vec<String>) -> Option<Value> {
+fn clean_patch(
+    value: Value,
+    schema: &KindSchema,
+    removed: &mut Vec<String>,
+) -> Result<Option<Value>> {
     match value {
         Value::Object(map) => {
             let was_empty = map.is_empty();
-            let cleaned: Settings = map
-                .into_iter()
-                .filter_map(|(key, value)| {
-                    if matches(schema.volatile, &key) {
-                        removed.push(key);
-                        None
-                    } else {
-                        clean_patch(value, schema, removed).map(|v| (key, v))
-                    }
-                })
-                .collect();
-            (was_empty || !cleaned.is_empty()).then_some(Value::Object(cleaned))
+            let mut cleaned = Settings::new();
+            for (key, value) in map {
+                if matches(schema.volatile, &key) {
+                    removed.push(key);
+                } else if let Some(value) = clean_patch(value, schema, removed)? {
+                    cleaned.insert(key, value);
+                }
+            }
+            Ok((was_empty || !cleaned.is_empty()).then_some(Value::Object(cleaned)))
         }
         Value::Array(values) => {
-            let was_empty = values.is_empty();
-            let cleaned: Vec<_> = values
-                .into_iter()
-                .map(|v| clean_patch(v, schema, removed))
-                .collect();
-            (was_empty || cleaned.iter().any(Option::is_some)).then(|| {
-                Value::Array(
-                    cleaned
-                        .into_iter()
-                        .map(|v| v.unwrap_or(Value::Object(Settings::new())))
-                        .collect(),
-                )
-            })
+            let mut cleaned = Vec::with_capacity(values.len());
+            for value in values {
+                let start = removed.len();
+                let value = clean_patch(value, schema, removed)?.ok_or_else(|| {
+                    Error::Usage(format!(
+                        "array element contains only volatile fields: {}",
+                        removed[start..].join(", ")
+                    ))
+                })?;
+                cleaned.push(value);
+            }
+            Ok(Some(Value::Array(cleaned)))
         }
-        v => Some(v),
+        v => Ok(Some(v)),
     }
 }
 fn effects(c: &NewChange, after: Option<&Resource>, schema: &KindSchema) -> Vec<FieldChange> {
@@ -263,12 +263,44 @@ impl Engine {
         self
     }
 
+    /// Refuse new and queued changes.
+    pub fn stop_accepting(&self) {
+        self.drain.stop_accepting();
+    }
+
+    /// Wait for the current change to complete, up to the supplied limit.
+    pub async fn finish_current(&self, limit: Duration) -> bool {
+        self.drain.finish_current(limit).await
+    }
+
+    fn is_accepting(&self) -> bool {
+        *self.drain.accepting.borrow()
+    }
+
+    pub(crate) async fn try_settle(&self) {
+        if let Ok(_lock) = self.drain.lock.try_lock()
+            && self.is_accepting()
+            && self
+                .store
+                .unsettled(&self.scope.controller)
+                .is_ok_and(|rows| rows.iter().any(|row| row.new.scope == self.scope))
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(100), self.settle_locked()).await;
+        }
+    }
+
     async fn lock_change(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        tokio::time::timeout(self.change_wait, self.change_lock.lock())
-            .await
-            .map_err(|_| Error::LockTimeout {
-                controller: self.scope.controller.clone(),
-            })
+        let mut accepting = self.drain.accepting.subscribe();
+        let lock = tokio::select! {
+            biased;
+            _ = accepting.wait_for(|value| !*value) => Err(Error::Locked("engine is locking".into())),
+            result = tokio::time::timeout(self.change_wait, self.drain.lock.lock()) => result
+                .map_err(|_| Error::LockTimeout { controller: self.scope.controller.clone() }),
+        }?;
+        if !*accepting.borrow() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
+        Ok(lock)
     }
 
     /// Resolve unsettled changes by reading the controller.
@@ -319,7 +351,11 @@ impl Engine {
                     outcome,
                     after,
                     side_effects: vec![],
-                    error: c.finish.error,
+                    error: if outcome == Outcome::Succeeded {
+                        None
+                    } else {
+                        c.finish.error
+                    },
                 },
             )?;
             result.settled.push(format_id(c.id));
@@ -388,14 +424,34 @@ impl Engine {
     }
 
     // Task 12 connects the pipeline to catalog writes.
-    // Keep the ordered transaction steps together until the catalog connects them.
-    #[allow(dead_code, clippy::too_many_lines)]
+    #[allow(dead_code)] // Until catalog writes are connected.
     pub(crate) async fn change(
+        &self,
+        i: Intent,
+        o: &ChangeOptions,
+        origin: Origin,
+    ) -> Result<ChangeResult> {
+        if !self.is_accepting() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
+        let engine = self.clone();
+        let options = o.clone();
+        tokio::spawn(async move { engine.run_change(i, &options, origin).await })
+            .await
+            .map_err(|_| Error::Storage("change worker failed".into()))?
+    }
+
+    // Keep the ordered transaction steps together.
+    #[allow(clippy::too_many_lines)]
+    async fn run_change(
         &self,
         mut i: Intent,
         o: &ChangeOptions,
         origin: Origin,
     ) -> Result<ChangeResult> {
+        if !self.is_accepting() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
         validate_patch(&Value::Object(i.patch.clone()), "settings")?;
         if i.action != Action::Create && i.target.is_none() {
             return Err(Error::Usage("missing target".into()));
@@ -411,7 +467,7 @@ impl Engine {
             Value::Object(std::mem::take(&mut i.patch)),
             schema,
             &mut removed,
-        );
+        )?;
         i.patch = patch
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
@@ -618,6 +674,9 @@ impl Engine {
                 .map(|r| r.id)
                 .collect();
         }
+        if !self.is_accepting() {
+            return Err(Error::Locked("engine is locking".into()));
+        }
         let id = self.store.insert_pending(&c)?;
         let sent = match c.action {
             Action::Create => self.adapter.create(c.kind, &c.requested).await.map(Some),
@@ -640,7 +699,7 @@ impl Engine {
                         .map_err(|_| result_not_stored(id))?;
                     c.vendor_id = Some(vendor_id);
                 }
-                // Task 10b will own this future so a dropped caller cannot cancel read-back.
+                // The owned change task completes read-back even if the caller disconnects.
                 let read = self
                     .adapter
                     .get(c.kind, c.vendor_id.as_deref().unwrap_or_default())
@@ -696,7 +755,11 @@ impl Engine {
                     .observe(&c, false)
                     .await
                     .unwrap_or((Outcome::Unknown, None));
-                (outcome, after, Some(error.message))
+                (
+                    outcome,
+                    after,
+                    (outcome != Outcome::Succeeded).then_some(error.message),
+                )
             }
         };
         let side_effects = if outcome == Outcome::Succeeded {

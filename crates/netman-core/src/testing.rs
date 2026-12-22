@@ -40,7 +40,15 @@ struct State {
     readback: Readback,
 }
 
+type Pause = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
 pub struct FakeAdapter {
+    write_pause: Mutex<Option<Pause>>,
+    readback_pause: Mutex<Option<Pause>>,
+    readback_ready: Mutex<bool>,
     state: Mutex<State>,
     #[cfg(test)]
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -51,6 +59,9 @@ impl FakeAdapter {
     #[must_use]
     pub fn new(resources: Vec<Resource>) -> Self {
         Self {
+            write_pause: Mutex::new(None),
+            readback_pause: Mutex::new(None),
+            readback_ready: Mutex::new(false),
             state: Mutex::new(State {
                 resources,
                 fail_next: None,
@@ -76,6 +87,36 @@ impl FakeAdapter {
             #[cfg(test)]
             before_write: Mutex::new(None),
         }
+    }
+
+    fn pause(slot: &Mutex<Option<Pause>>) -> Pause {
+        let pair = (
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+        *slot.lock().unwrap() = Some(pair.clone());
+        pair
+    }
+
+    pub fn pause_next_write(&self) -> Pause {
+        Self::pause(&self.write_pause)
+    }
+
+    pub fn pause_readback(&self) -> Pause {
+        Self::pause(&self.readback_pause)
+    }
+
+    async fn wait_pause(pause: Option<Pause>) {
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+
+    async fn wait_write(&self) {
+        let pause = self.write_pause.lock().unwrap().take();
+        Self::wait_pause(pause).await;
+        *self.readback_ready.lock().unwrap() = true;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -266,6 +307,12 @@ impl Adapter for FakeAdapter {
             .collect())
     }
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError> {
+        let pause = if *self.readback_ready.lock().unwrap() {
+            self.readback_pause.lock().unwrap().take()
+        } else {
+            None
+        };
+        Self::wait_pause(pause).await;
         let state = self.call("get")?;
         #[cfg(test)]
         let mut state = state;
@@ -287,6 +334,7 @@ impl Adapter for FakeAdapter {
             .cloned())
     }
     async fn create(&self, kind: Kind, settings: &Settings) -> Result<String, VendorError> {
+        self.wait_write().await;
         let mut state = self.call("create")?;
         let id = loop {
             state.next_id += 1;
@@ -314,6 +362,7 @@ impl Adapter for FakeAdapter {
         Ok(id)
     }
     async fn update(&self, current: &Resource, patch: &Settings) -> Result<(), VendorError> {
+        self.wait_write().await;
         let mut state = self.call("update")?;
         #[cfg(test)]
         {
@@ -343,6 +392,7 @@ impl Adapter for FakeAdapter {
         completed(&mut state)
     }
     async fn delete(&self, current: &Resource) -> Result<(), VendorError> {
+        self.wait_write().await;
         let mut state = self.call("delete")?;
         let index = state
             .resources
@@ -368,6 +418,18 @@ impl Adapter for FakeAdapter {
         }
         Ok(state.guard.clone())
     }
+}
+
+/// Exercise the real change pipeline from service tests before catalog writes are connected.
+/// # Errors
+/// Returns pipeline errors.
+pub async fn test_change(
+    engine: &crate::engine::Engine,
+    intent: crate::pipeline::Intent,
+    options: &crate::engine::ChangeOptions,
+    origin: crate::store::Origin,
+) -> crate::error::Result<crate::pipeline::ChangeResult> {
+    engine.change(intent, options, origin).await
 }
 
 #[cfg(test)]
