@@ -135,6 +135,7 @@ pub struct Change {
 }
 #[derive(Debug, Clone)]
 pub struct ChangeFilter {
+    pub scope: Option<Scope>,
     pub limit: u32,
     pub kind: Option<Kind>,
     pub outcome: Option<Outcome>,
@@ -276,10 +277,17 @@ impl Store {
     pub fn changes(&self, f: &ChangeFilter) -> Result<Vec<Change>> {
         list(
             &*self.lock()?,
-            "SELECT id,record FROM changes WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR outcome=?2) ORDER BY id DESC LIMIT ?3",
+            "SELECT id,record FROM changes
+             WHERE (?1 IS NULL OR kind=?1)
+               AND (?2 IS NULL OR outcome=?2)
+               AND (?3 IS NULL OR controller=?3)
+               AND (?4 IS NULL OR json_extract(record, '$.new.scope.site')=?4)
+             ORDER BY id DESC LIMIT ?5",
             params![
                 f.kind.map(Kind::as_str),
                 f.outcome.map(Outcome::as_str),
+                f.scope.as_ref().map(|scope| scope.controller.as_str()),
+                f.scope.as_ref().map(|scope| scope.site.as_str()),
                 f.limit
             ],
         )

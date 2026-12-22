@@ -25,15 +25,37 @@ pub fn settings(s: &Settings, schema: &KindSchema) -> Settings {
         })
         .collect()
 }
+fn without_volatile_value(v: &Value, schema: &KindSchema) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(without_volatile(map, schema)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| without_volatile_value(v, schema))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+#[must_use]
+pub fn without_volatile(s: &Settings, schema: &KindSchema) -> Settings {
+    s.iter()
+        .filter(|(key, _)| !matches(schema.volatile, key))
+        .map(|(key, v)| (key.clone(), without_volatile_value(v, schema)))
+        .collect()
+}
+
 #[must_use]
 pub fn changes(c: &[FieldChange], schema: &KindSchema) -> Vec<FieldChange> {
     c.iter()
+        .filter(|change| !matches(schema.volatile, &change.path))
         .map(|change| {
             let redact = |v: &Value| {
                 if matches(schema.secret, &change.path) {
                     Value::String(REDACTED.into())
                 } else {
-                    value(v, schema)
+                    without_volatile_value(&value(v, schema), schema)
                 }
             };
             FieldChange {
@@ -78,5 +100,19 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].before, Some(json!("[redacted]")));
         assert_eq!(result[0].after, Some(json!("[redacted]")));
+    }
+    #[test]
+    fn volatile_keys_are_removed_at_every_depth() {
+        let schema = KindSchema {
+            volatile: &["stat_*"],
+            ..schema()
+        };
+        let input =
+            json!({"stat_rx":1,"nested":{"stat_rx":2,"keep":3},"array":[[{"stat_tx":4,"keep":5}]]});
+        let expected = json!({"nested":{"keep":3},"array":[[{"keep":5}]]});
+        assert_eq!(
+            without_volatile(input.as_object().unwrap(), &schema),
+            *expected.as_object().unwrap()
+        );
     }
 }

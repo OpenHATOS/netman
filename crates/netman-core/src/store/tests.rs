@@ -186,6 +186,7 @@ fn pending_change_survives_reopen() {
     let other = store.insert_pending(&change()).unwrap();
     let rows = store
         .changes(&ChangeFilter {
+            scope: None,
             limit: 1,
             kind: Some(Kind::Networks),
             outcome: Some(Outcome::Pending),
@@ -196,6 +197,7 @@ fn pending_change_survives_reopen() {
     assert_eq!(
         store
             .changes(&ChangeFilter {
+                scope: None,
                 limit: 10,
                 kind: Some(Kind::Wifi),
                 outcome: None

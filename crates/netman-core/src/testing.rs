@@ -15,6 +15,8 @@ struct State {
     drop_keys: Vec<String>,
     guard: GuardFinding,
     offline: bool,
+    #[cfg(test)]
+    reject_operations: bool,
     next_id: u64,
 }
 
@@ -34,6 +36,8 @@ impl FakeAdapter {
                 drop_keys: Vec::new(),
                 guard: GuardFinding::Safe,
                 offline: false,
+                #[cfg(test)]
+                reject_operations: false,
                 next_id: 0,
             }),
             calls: Mutex::new(Vec::new()),
@@ -64,6 +68,15 @@ impl FakeAdapter {
 
     pub fn go_offline(&self) {
         self.state().offline = true;
+    }
+
+    pub fn go_online(&self) {
+        self.state().offline = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_operations(&self) {
+        self.state().reject_operations = true;
     }
 
     fn call(&self, name: &str) -> Result<MutexGuard<'_, State>, VendorError> {
@@ -109,7 +122,14 @@ impl Adapter for FakeAdapter {
         "fake"
     }
     fn supports(&self, _op: &Operation) -> bool {
-        true
+        #[cfg(test)]
+        {
+            !self.state().reject_operations
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
     fn schema(&self, _kind: Kind) -> &'static KindSchema {
         &SCHEMA
@@ -223,5 +243,99 @@ impl Adapter for FakeAdapter {
     }
     async fn guard(&self, _planned: &Planned<'_>) -> Result<GuardFinding, VendorError> {
         Ok(self.call("guard")?.guard.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn error() -> VendorError {
+        VendorError {
+            message: "invented failure".into(),
+            delivery: Delivery::Unknown,
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_next_is_consumed_without_applying_write() {
+        let fake = FakeAdapter::new(vec![]);
+        fake.fail_next(error());
+        assert_eq!(
+            fake.create(Kind::Networks, &Settings::new())
+                .await
+                .unwrap_err()
+                .delivery,
+            Delivery::Unknown
+        );
+        assert_eq!(fake.list(Kind::Networks).await.unwrap(), []);
+        assert!(fake.create(Kind::Networks, &Settings::new()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn apply_then_fail_lands_write_and_is_consumed() {
+        let fake = FakeAdapter::new(vec![]);
+        fake.apply_then_fail(error());
+        assert_eq!(
+            fake.create(Kind::Networks, &Settings::new())
+                .await
+                .unwrap_err()
+                .delivery,
+            Delivery::Unknown
+        );
+        assert_eq!(fake.list(Kind::Networks).await.unwrap().len(), 1);
+        assert!(fake.create(Kind::Networks, &Settings::new()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn drop_on_update_removes_keys_on_each_update() {
+        let fake = FakeAdapter::new(vec![]);
+        let patch = json!({"drop":1,"keep":2}).as_object().unwrap().clone();
+        let id = fake.create(Kind::Networks, &patch).await.unwrap();
+        fake.drop_on_update(&["drop"]);
+        for _ in 0..2 {
+            let current = fake.get(Kind::Networks, &id).await.unwrap().unwrap();
+            fake.update(&current, &patch).await.unwrap();
+            let updated = fake.get(Kind::Networks, &id).await.unwrap().unwrap();
+            assert_eq!(
+                updated.settings,
+                json!({"keep":2}).as_object().unwrap().clone()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_guard_returns_configured_finding() {
+        let fake = FakeAdapter::new(vec![]);
+        let patch = Settings::new();
+        let planned = Planned {
+            action: crate::store::Action::Create,
+            kind: Kind::Networks,
+            current: None,
+            patch: &patch,
+        };
+        let finding = GuardFinding::Risky(vec!["test risk".into()]);
+        fake.set_guard(finding.clone());
+        assert_eq!(fake.guard(&planned).await.unwrap(), finding);
+    }
+
+    #[tokio::test]
+    async fn go_offline_rejects_calls_and_logs_attempts() {
+        let fake = FakeAdapter::new(vec![]);
+        fake.go_offline();
+        assert_eq!(
+            fake.list(Kind::Networks).await.unwrap_err().delivery,
+            Delivery::NotSent
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), ["list"]);
+    }
+
+    #[tokio::test]
+    async fn go_online_restores_calls() {
+        let fake = FakeAdapter::new(vec![]);
+        fake.go_offline();
+        fake.go_online();
+        assert!(fake.list(Kind::Networks).await.is_ok());
     }
 }

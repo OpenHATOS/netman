@@ -151,7 +151,7 @@ macro_rules! catalog {
             operation("networks", Verb::Create, OpClass::Config, Some(Kind::Networks), "Create network", network_inputs!(true,)),
             operation("networks", Verb::Update, OpClass::Config, Some(Kind::Networks), "Update network", network_inputs!(false, TARGET)),
             operation("networks", Verb::Delete, OpClass::Config, Some(Kind::Networks), "Delete network", &[TARGET]),
-            operation("changes", Verb::ChangeList, OpClass::Read, None, "List changes", &[]),
+            operation("changes", Verb::ChangeList, OpClass::Read, None, "List the 100 most recent changes in the selected controller and site", &[]),
             operation("changes", Verb::ChangeShow, OpClass::Read, None, "Show change", &[CHANGE_TARGET]),
             operation("undo", Verb::Undo, OpClass::Config, None, "Undo change", &[CHANGE_TARGET]),
             operation("config", Verb::ConfigCheck, OpClass::Read, None, "Check controller configuration", &[]),

@@ -2,7 +2,7 @@ use crate::{
     adapter::Adapter,
     catalog::{OpClass, Operation, Verb},
     error::{Error, Result},
-    model::{Kind, KindSchema, Resource, Settings, matches},
+    model::{Kind, KindSchema, Resource, Settings},
     redact,
     store::{Change, ChangeFilter, Origin, Scope, Store, parse_id},
 };
@@ -121,12 +121,13 @@ impl Engine {
             }
             Verb::ChangeList => {
                 let changes = self.store.changes(&ChangeFilter {
+                    scope: Some(self.scope.clone()),
                     limit: 100,
                     kind: None,
                     outcome: None,
                 })?;
                 Ok(
-                    json!({"items": changes.into_iter().filter(|c| c.new.scope == self.scope).map(|c| self.change_output(c)).collect::<Vec<_>>() }),
+                    json!({"items": changes.into_iter().map(|c| self.change_output(c)).collect::<Vec<_>>() }),
                 )
             }
             Verb::ChangeShow => {
@@ -154,9 +155,9 @@ impl Engine {
     fn change_output(&self, mut change: Change) -> Value {
         let schema = self.schema(change.new.kind);
         if let Value::Object(inputs) = &change.new.inputs {
-            change.new.inputs = json!(redact::settings(inputs, schema));
+            change.new.inputs = json!(visible(inputs, schema));
         }
-        change.new.requested = redact::settings(&change.new.requested, schema);
+        change.new.requested = visible(&change.new.requested, schema);
         for resource in [&mut change.new.before, &mut change.finish.after]
             .into_iter()
             .flatten()
@@ -172,9 +173,7 @@ impl Engine {
 }
 
 fn visible(settings: &Settings, schema: &KindSchema) -> Settings {
-    let mut settings = redact::settings(settings, schema);
-    settings.retain(|key, _| !matches(schema.volatile, key));
-    settings
+    redact::settings(&redact::without_volatile(settings, schema), schema)
 }
 
 fn target(inputs: &Settings) -> Result<&str> {
@@ -349,5 +348,190 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(&error, Error::Usage(message) if message.contains("vlna")));
+    }
+
+    fn new_change(scope: Scope) -> crate::store::NewChange {
+        crate::store::NewChange {
+            scope,
+            operation: "networks_update".into(),
+            action: crate::store::Action::Update,
+            kind: Kind::Networks,
+            vendor_id: Some("a".into()),
+            name: "Alpha".into(),
+            inputs: json!({}),
+            requested: Settings::new(),
+            before: None,
+            existing_ids: vec![],
+            origin: request(json!({})).origin,
+            forced: false,
+            undoes: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_list_filters_scope_before_limit() {
+        let (engine, _dir) = engine(vec![]);
+        let own = engine
+            .store
+            .insert_pending(&new_change(engine.scope.clone()))
+            .unwrap();
+        for scope in [
+            Scope {
+                controller: "other".into(),
+                site: engine.scope.site.clone(),
+            },
+            Scope {
+                controller: engine.scope.controller.clone(),
+                site: "other".into(),
+            },
+        ] {
+            for _ in 0..101 {
+                engine
+                    .store
+                    .insert_pending(&new_change(scope.clone()))
+                    .unwrap();
+            }
+        }
+        let result = engine
+            .execute(find("changes_list").unwrap(), request(json!({})))
+            .await
+            .unwrap();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], own);
+    }
+
+    #[test]
+    fn change_output_redacts_secrets_and_volatile() {
+        use crate::{
+            diff::FieldChange,
+            store::{Finish, Outcome},
+        };
+        let (engine, _dir) = engine(vec![]);
+        let secret = "invented-test-secret";
+        let data = json!({"secret":secret,"nested":{"stat_rx":4,"secret":secret},"array":[{"stat_tx":5,"secret":secret,"keep":true}]});
+        let settings = data.as_object().unwrap().clone();
+        let mut r = resource("a", "Alpha");
+        r.settings = settings.clone();
+        r.official = Some(settings.clone());
+        let mut new = new_change(engine.scope.clone());
+        new.inputs = data;
+        new.requested = settings.clone();
+        new.before = Some(r.clone());
+        let change = Change {
+            id: 1,
+            created_at: "test".into(),
+            trace_id: "test".into(),
+            new,
+            finish: Finish {
+                outcome: Outcome::Succeeded,
+                after: Some(r),
+                side_effects: vec![
+                    FieldChange {
+                        path: "secret".into(),
+                        before: Some(json!(secret)),
+                        after: Some(json!(secret)),
+                    },
+                    FieldChange {
+                        path: "nested".into(),
+                        before: Some(json!([{"secret":secret,"stat_rx":1}])),
+                        after: Some(json!([{"secret":secret,"stat_rx":2}])),
+                    },
+                ],
+                error: None,
+            },
+            state_only: false,
+            expected_before: Some(settings.clone()),
+            expected_after: Some(settings),
+        };
+        let output = engine.change_output(change);
+        for pointer in [
+            "/new/inputs",
+            "/new/requested",
+            "/new/before/settings",
+            "/new/before/official",
+            "/finish/after/settings",
+            "/finish/after/official",
+            "/expected_before",
+            "/expected_after",
+        ] {
+            let field = output.pointer(pointer).unwrap();
+            assert_eq!(field["secret"], "[redacted]");
+            assert_eq!(field["nested"]["secret"], "[redacted]");
+            assert_eq!(field["array"][0]["secret"], "[redacted]");
+            assert_eq!(field["array"][0]["keep"], true);
+            assert!(field["nested"].get("stat_rx").is_none(), "{pointer}");
+            assert!(field["array"][0].get("stat_tx").is_none(), "{pointer}");
+        }
+        assert_eq!(
+            output["finish"]["side_effects"][0]["before"][0],
+            "[redacted]"
+        );
+        assert_eq!(
+            output["finish"]["side_effects"][0]["after"][0],
+            "[redacted]"
+        );
+        for side in ["before", "after"] {
+            let nested = &output["finish"]["side_effects"][1][side][0][0];
+            assert_eq!(nested["secret"], "[redacted]");
+            assert!(nested.get("stat_rx").is_none());
+        }
+        assert!(!output.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn changes_show_rejects_other_scope() {
+        let (engine, _dir) = engine(vec![]);
+        let scope = Scope {
+            controller: engine.scope.controller.clone(),
+            site: "other".into(),
+        };
+        let id = engine.store.insert_pending(&new_change(scope)).unwrap();
+        let error = engine
+            .execute(
+                find("changes_show").unwrap(),
+                request(json!({"target": crate::store::format_id(id)})),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn config_check_returns_controller_info() {
+        let (engine, _dir) = engine(vec![]);
+        let result = engine
+            .execute(find("config_check").unwrap(), request(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"version":"test","site_id":"test"}));
+    }
+
+    #[tokio::test]
+    async fn missing_target_and_bad_type_are_usage_errors() {
+        let (engine, _dir) = engine(vec![]);
+        for inputs in [json!({}), json!({"target":42})] {
+            let error = engine
+                .execute(find("networks_show").unwrap(), request(inputs))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Usage(message) if message.contains("target")));
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_read_names_vendor() {
+        let (mut engine, _dir) = engine(vec![]);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        fake.reject_operations();
+        engine.adapter = fake.clone();
+        let error = engine
+            .execute(find("networks_list").unwrap(), request(json!({})))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported { vendor, operation } if vendor == "fake" && operation == "networks_list")
+        );
+        assert!(fake.calls.lock().unwrap().is_empty());
     }
 }
