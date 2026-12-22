@@ -184,6 +184,14 @@ fn change_text(value: &Value) -> io::Result<String> {
             lines.push(format!("{label}  {target}  {}", field_change(change)));
         }
     }
+    if value["resource"].is_null()
+        && changes.iter().any(|change| {
+            change["path"] == "name" && change["before"].is_null() && change["after"].is_string()
+        })
+        && let Some(id) = value["resource_id"].as_str()
+    {
+        lines.push(format!("resource {}", clean(id)));
+    }
     if let Some(message) = value["message"].as_str() {
         lines.push(clean(message));
     }

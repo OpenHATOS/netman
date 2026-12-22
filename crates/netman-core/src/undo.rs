@@ -26,11 +26,12 @@ fn redacted(value: &Value) -> bool {
     }
 }
 
-pub(crate) fn no_change(warnings: Vec<String>) -> ChangeResult {
+pub(crate) fn no_change(warnings: Vec<String>, resource_id: Option<String>) -> ChangeResult {
     ChangeResult {
         change_id: None,
         status: Status::NoChange,
         resource: None,
+        resource_id,
         changes: vec![],
         side_effects: vec![],
         warnings,
@@ -279,7 +280,7 @@ impl Engine {
         let mut restored = current.clone().unwrap_or_default();
         let schema = self.schema(c.new.kind);
         let mut conflicts = vec![];
-        let mut result = no_change(warnings);
+        let mut result = no_change(warnings, Some(id.to_owned()));
         for field in diff(old, after, schema) {
             let key = field.path;
             let live = restored.get(&key);

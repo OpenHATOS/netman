@@ -24,6 +24,10 @@ pub trait Adapter: Send + Sync {
     async fn info(&self) -> Result<ControllerInfo, VendorError>;
     async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError>;
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError>;
+    /// Read the primary resource without optional detail enrichment for write verification.
+    async fn get_for_write(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError> {
+        self.get(kind, id).await
+    }
     /// Whether a listed resource has the ID needed to confirm its creation.
     fn has_create_id(&self, _resource: &Resource) -> bool {
         true

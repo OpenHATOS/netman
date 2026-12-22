@@ -666,3 +666,40 @@ async fn official_pages_reject_repeated_ids() {
     assert_eq!(error.delivery, Delivery::Unknown);
     assert!(error.message.contains("duplicate") && !error.message.contains("example-id"));
 }
+
+#[tokio::test]
+async fn official_detail_retry_and_fallback() {
+    for status in [404, 500, 401, 403] {
+        let s = MockServer::start().await;
+        sites(&s).await;
+        legacy(
+            &s,
+            "rest/networkconf",
+            json!([{"_id":"n1","external_id":"ext","name":"lab","purpose":"corporate"}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-1/networks/ext",
+            ))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(if status == 401 || status == 403 { 1 } else { 4 })
+            .mount(&s)
+            .await;
+        let result = adapter(&s, "default")
+            .with_detail_retry_delays([std::time::Duration::ZERO; 3])
+            .get(Kind::Networks, "ext")
+            .await;
+        if status == 404 {
+            assert!(result.unwrap().unwrap().official.is_none());
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .contains(&format!("HTTP {status}"))
+            );
+        }
+        s.verify().await;
+    }
+}

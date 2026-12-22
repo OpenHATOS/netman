@@ -21,12 +21,19 @@ type Records = Arc<std::sync::Mutex<Vec<Value>>>;
 // Stateful HTTP console: exercises the real UniFi adapter, guard, service,
 // socket protocol, change history and undo, with invented network records.
 async fn live_console(side_effect: bool) -> (Fixture, MockServer, Records, JoinHandle<Result<()>>) {
+    live_console_with_detail_errors(side_effect, None).await
+}
+
+async fn live_console_with_detail_errors(
+    side_effect: bool,
+    detail_errors: Option<(u16, usize)>,
+) -> (Fixture, MockServer, Records, JoinHandle<Result<()>>) {
     let mock = MockServer::start().await;
     let records = Arc::new(std::sync::Mutex::new(vec![
         json!({"_id":"management","external_id":"management-external","name":"Mock management","purpose":"corporate","vlan":3900,"ip_subnet":"127.0.0.1/24","dhcpd_enabled":false}),
         json!({"_id":"overlap","external_id":"overlap-external","name":"Mock overlap","purpose":"corporate","vlan":10,"ip_subnet":"10.213.0.1/23"}),
     ]));
-    mount_networks(&mock, &records, side_effect).await;
+    mount_networks(&mock, &records, side_effect, detail_errors).await;
     mount_auxiliary(&mock, &records).await;
     mount_info(&mock, "11.1.61", "default").await;
     let mut f = Fixture::new();
@@ -42,7 +49,12 @@ async fn live_console(side_effect: bool) -> (Fixture, MockServer, Records, JoinH
     (f, mock, records, task)
 }
 
-async fn mount_networks(mock: &MockServer, records: &Records, side_effect: bool) {
+async fn mount_networks(
+    mock: &MockServer,
+    records: &Records,
+    side_effect: bool,
+    detail_errors: Option<(u16, usize)>,
+) {
     let legacy = "/proxy/network/api/s/default/rest/networkconf";
     let state = records.clone();
     Mock::given(method("GET"))
@@ -87,6 +99,7 @@ async fn mount_networks(mock: &MockServer, records: &Records, side_effect: bool)
         .mount(mock)
         .await;
     let state = records.clone();
+    let detail_reads = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
     Mock::given(method("GET"))
         .and(path_regex(
             "/proxy/network/integration/v1/sites/site-1/networks/.*",
@@ -94,6 +107,16 @@ async fn mount_networks(mock: &MockServer, records: &Records, side_effect: bool)
         .respond_with(move |request: &wiremock::Request| {
             let id = request.url.path_segments().unwrap().next_back().unwrap();
             let state = state.lock().unwrap();
+            if id.starts_with("external-")
+                && let Some((status, count)) = detail_errors
+            {
+                let mut reads = detail_reads.lock().unwrap();
+                let read = reads.entry(id.to_owned()).or_default();
+                *read += 1;
+                if *read <= count {
+                    return ResponseTemplate::new(status);
+                }
+            }
             match state.iter().find(|r| r["external_id"] == id) {
                 Some(resource) => ResponseTemplate::new(200)
                     .set_body_json(json!({"id":id,"name":resource["name"]})),
@@ -300,7 +323,7 @@ async fn live_sequence_mock_failures() {
                                             return Err("outcome_unknown".into());
                                         }
                                         LiveFault::UndoMissingId => {
-                                            response["resource"]["id"] = serde_json::Value::Null;
+                                            response["resource_id"] = serde_json::Value::Null;
                                         }
                                         _ => {}
                                     }
@@ -436,7 +459,7 @@ async fn live_sequence_mock_failures() {
             LiveFault::DeleteRecordOtherTestName => "wrong change name",
             LiveFault::DeleteRecordRead => "changes_show failed",
             LiveFault::DeleteListRead => "networks_list failed",
-            LiveFault::UndoMissingId => "missing id",
+            LiveFault::UndoMissingId => "missing resource_id",
             LiveFault::UndoUnknown
             | LiveFault::UndoAmbiguousRecovery
             | LiveFault::UndoExistingIdRecovery
@@ -594,7 +617,7 @@ async fn cleanup_fault(fault: CleanupFault) -> CleanupResult {
                         interrupted.store(true, Ordering::SeqCst);
                     }
                     if tool == "networks_create" && fault == CleanupFault::CreateMissingId {
-                        response["resource"]["id"] = Value::Null;
+                        response["resource_id"] = Value::Null;
                     }
                     if tool == "networks_create" && fault == CleanupFault::CreateLost {
                         return Err("socket read failed".into());
@@ -826,4 +849,66 @@ async fn live_r40_signals_before_write_and_during_cleanup() {
             .iter()
             .any(|m| m.contains("cleanup failed"))
     );
+}
+
+#[tokio::test]
+async fn live_sequence_handles_delayed_official_details() {
+    for (status, count, succeeds) in [
+        (404, 2, true),
+        (500, 2, true),
+        (404, 5, true),
+        (500, 8, false),
+    ] {
+        let (f, mock, records, _task) =
+            live_console_with_detail_errors(false, Some((status, count))).await;
+        let before = records.lock().unwrap().clone();
+        let socket = f.socket();
+        let result =
+            tokio::task::spawn_blocking(move || {
+                live::run_with(
+                    &socket,
+                    |tool, inputs, timeout| {
+                        let result = live::socket_call(&socket, tool, inputs, timeout)?;
+                        if matches!(tool, "networks_create" | "networks_update" | "undo") {
+                            assert!(result["resource_id"].is_string());
+                            assert_eq!(result["resource"]["id"], result["resource_id"]);
+                            assert!(!result["warnings"].as_array().unwrap().iter().any(
+                                |warning| warning.as_str().unwrap().contains("Read-back failed")
+                            ));
+                        }
+                        Ok(result)
+                    },
+                    &AtomicBool::new(false),
+                    |_| {},
+                    |_| {},
+                );
+            })
+            .await;
+        assert_eq!(result.is_ok(), succeeds, "HTTP {status}, count {count}");
+        if let Err(error) = result {
+            assert!(
+                error
+                    .into_panic()
+                    .downcast_ref::<String>()
+                    .unwrap()
+                    .contains("vendor HTTP 500")
+            );
+        }
+        assert_eq!(*records.lock().unwrap(), before);
+        let requests = mock.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            if succeeds { 2 } else { 1 }
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .count(),
+            if succeeds { 2 } else { 1 }
+        );
+    }
 }

@@ -20,6 +20,7 @@ pub struct UnifiAdapter {
     client: Client,
     controller: reqwest::Url,
     local_ip: Option<IpAddr>,
+    detail_retry_delays: [Duration; 3],
 }
 
 impl UnifiAdapter {
@@ -44,7 +45,18 @@ impl UnifiAdapter {
             client: Client::connect(cfg, key, timeout)?,
             controller: cfg.url.clone(),
             local_ip: None,
+            detail_retry_delays: [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+            ],
         })
+    }
+    /// Override detail retry delays (for example, for mock console tests).
+    #[must_use]
+    pub fn with_detail_retry_delays(mut self, delays: [Duration; 3]) -> Self {
+        self.detail_retry_delays = delays;
+        self
     }
     /// Override the local address used to identify this computer.
     #[must_use]
@@ -99,19 +111,51 @@ impl Adapter for UnifiAdapter {
         kind: Kind,
         id: &str,
     ) -> std::result::Result<Option<Resource>, VendorError> {
-        let Some(mut r) = self.list(kind).await?.into_iter().find(|r| r.id == id) else {
+        let Some(mut r) = self.get_for_write(kind, id).await? else {
             return Ok(None);
         };
         if let Some(path) = kinds::official_detail(&r) {
-            let detail = self.client.official(Method::GET, &path, None).await?;
-            r.official = Some(
-                detail
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| failure(Delivery::Unknown, "invalid official resource"))?,
-            );
+            let mut delays = self.detail_retry_delays.into_iter();
+            let detail = loop {
+                let read =
+                    self.client
+                        .official(Method::GET, &path, None)
+                        .await
+                        .and_then(|detail| {
+                            detail.as_object().cloned().ok_or_else(|| {
+                                failure(Delivery::Unknown, "invalid official resource")
+                            })
+                        });
+                match read {
+                    Ok(detail) => break detail,
+                    Err(error) => {
+                        let status = error
+                            .message
+                            .strip_prefix("HTTP ")
+                            .and_then(|message| message.get(..3));
+                        if matches!(status, Some("401" | "403")) {
+                            return Err(error);
+                        }
+                        if let Some(delay) = delays.next() {
+                            tokio::time::sleep(delay).await;
+                        } else if status == Some("404") {
+                            return Ok(Some(r));
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            r.official = Some(detail);
         }
         Ok(Some(r))
+    }
+    async fn get_for_write(
+        &self,
+        kind: Kind,
+        id: &str,
+    ) -> std::result::Result<Option<Resource>, VendorError> {
+        Ok(self.list(kind).await?.into_iter().find(|r| r.id == id))
     }
     fn has_create_id(&self, resource: &Resource) -> bool {
         resource.kind != Kind::Networks

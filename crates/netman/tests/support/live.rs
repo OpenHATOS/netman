@@ -128,8 +128,21 @@ pub fn socket_call(socket: &Path, tool: &str, inputs: Value, timeout: Duration) 
         .map_err(|_| CallError::from("socket read failed"))?;
     match serde_json::from_str(&line).map_err(|_| CallError::from("invalid socket response"))? {
         WireResponse::Ok(value) => Ok(value),
-        WireResponse::Err { code, details, .. } => Err(CallError {
+        WireResponse::Err {
             code,
+            details,
+            message,
+            ..
+        } => Err(CallError {
+            code: if code == "vendor" {
+                message
+                    .strip_prefix("HTTP ")
+                    .and_then(|s| s.get(..3))
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(code.clone(), |status| format!("vendor HTTP {status}"))
+            } else {
+                code
+            },
             change_id: details["change_id"].as_str().map(str::to_owned),
         }),
     }
@@ -249,13 +262,35 @@ struct Run<'a, F> {
     last: WriteEnd,
     interrupted: &'a AtomicBool,
     cleaning: bool,
+    wait: &'a mut dyn FnMut(Duration),
 }
 
 impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
-    fn read(&mut self, tool: &str, inputs: Value) -> Value {
+    fn read(&mut self, tool: &str, inputs: &Value) -> Value {
         self.check_interrupt();
-        let response = (self.call)(tool, inputs, READ_TIMEOUT)
-            .unwrap_or_else(|code| panic!("{tool} failed ({code})"));
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let response = loop {
+            let timeout = if self.cleaning {
+                Duration::from_secs(30)
+                    .saturating_sub(started.elapsed().max(waited))
+                    .max(Duration::from_millis(1))
+            } else {
+                READ_TIMEOUT
+            };
+            match (self.call)(tool, inputs.clone(), timeout) {
+                Ok(response) => break response,
+                Err(code) => {
+                    if !self.cleaning
+                        || started.elapsed().max(waited) + POLL_INTERVAL > Duration::from_secs(30)
+                    {
+                        panic!("{tool} failed ({code})");
+                    }
+                    (self.wait)(POLL_INTERVAL);
+                    waited += POLL_INTERVAL;
+                }
+            }
+        };
         self.check_interrupt();
         response
     }
@@ -268,11 +303,11 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
     }
 
     fn networks(&mut self) -> Vec<Value> {
-        items(&self.read("networks_list", json!({})))
+        items(&self.read("networks_list", &json!({})))
     }
 
     fn owned_live(&mut self, id: &str) -> Value {
-        let value = self.read("networks_show", json!({"target":id}));
+        let value = self.read("networks_show", &json!({"target":id}));
         assert!(value["id"] == id, "exact ID read failed");
         guard_name(string(&value, "name"));
         assert!(value["name"] == self.name, "owned name changed");
@@ -305,7 +340,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
                     self.changes.contains(target),
                     "undo change was not made by this run"
                 );
-                let record = self.read("changes_show", json!({"target":target}));
+                let record = self.read("changes_show", &json!({"target":target}));
                 assert!(
                     record["finish"]["outcome"] == "succeeded",
                     "undo requires succeeded change"
@@ -393,7 +428,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
         self.changes.insert(id.clone());
         if kind != WriteKind::Delete {
             self.last = WriteEnd::Unknown(kind, change_id);
-            let id = string(&response["resource"], "id");
+            let id = string(&response, "resource_id");
             assert!(!id.is_empty(), "missing id");
             if matches!(kind, WriteKind::Create | WriteKind::Recreate) {
                 assert!(
@@ -422,7 +457,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
         AUXILIARY
             .iter()
             .map(|tool| {
-                let mut names: Vec<_> = items(&self.read(tool, json!({})))
+                let mut names: Vec<_> = items(&self.read(tool, &json!({})))
                     .iter()
                     .map(|n| string(n, "name").to_owned())
                     .collect();
@@ -432,19 +467,19 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             .collect()
     }
 
-    fn cleanup(&mut self, wait: &mut impl FnMut(Duration), emit: &mut impl FnMut(String)) {
+    fn cleanup(&mut self, emit: &mut impl FnMut(String)) {
         assert!(!self.cleaning, "cleanup already started");
         self.cleaning = true;
         match self.last.clone() {
             WriteEnd::Never => return,
             WriteEnd::Unknown(WriteKind::Delete, _) | WriteEnd::Succeeded(WriteKind::Delete) => {
-                self.poll_deleted(wait);
+                self.poll_deleted();
                 return;
             }
             WriteEnd::Unknown(kind, change_id) => {
-                self.wait_for_settlement(change_id.as_deref(), wait);
+                self.wait_for_settlement(change_id.as_deref());
                 if matches!(kind, WriteKind::Create | WriteKind::Recreate)
-                    && !self.recover_created(wait, emit)
+                    && !self.recover_created(emit)
                 {
                     return;
                 }
@@ -463,7 +498,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             }));
             if let Err(error) = sent {
                 if matches!(self.last, WriteEnd::Unknown(WriteKind::Delete, _)) {
-                    self.poll_deleted(wait);
+                    self.poll_deleted();
                     return;
                 }
                 let networks = self.networks();
@@ -483,7 +518,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
         })
     }
 
-    fn poll_deleted(&mut self, wait: &mut impl FnMut(Duration)) {
+    fn poll_deleted(&mut self) {
         let started = Instant::now();
         let mut waited = Duration::ZERO;
         let limit = Duration::from_secs(30);
@@ -510,14 +545,14 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             let delay = remaining
                 .saturating_sub(Duration::from_secs(1))
                 .min(POLL_INTERVAL);
-            wait(delay);
+            (self.wait)(delay);
             waited += delay;
         }
         // Reserve the final second for a last bounded read.
         panic!("delete outcome remains unclear after polling");
     }
 
-    fn wait_for_settlement(&mut self, change_id: Option<&str>, wait: &mut impl FnMut(Duration)) {
+    fn wait_for_settlement(&mut self, change_id: Option<&str>) {
         let started = Instant::now();
         let mut waited = Duration::ZERO;
         let limit = Duration::from_secs(15);
@@ -544,16 +579,12 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
                 return;
             }
             let delay = limit.saturating_sub(elapsed).min(POLL_INTERVAL);
-            wait(delay);
+            (self.wait)(delay);
             waited += delay;
         }
     }
 
-    fn recover_created(
-        &mut self,
-        wait: &mut impl FnMut(Duration),
-        emit: &mut impl FnMut(String),
-    ) -> bool {
+    fn recover_created(&mut self, emit: &mut impl FnMut(String)) -> bool {
         for attempt in 0..2 {
             let networks = self.networks();
             assert!(
@@ -566,7 +597,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             );
             let found: Vec<_> = networks.iter().filter(|n| n["name"] == self.name).collect();
             match found.as_slice() {
-                [] if attempt == 0 => wait(POLL_INTERVAL),
+                [] if attempt == 0 => (self.wait)(POLL_INTERVAL),
                 [] => {
                     emit(format!("no test network was left ({})", self.name));
                     return false;
@@ -608,7 +639,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             json!({"name":self.name,"vlan":vlan,"settings":{"ip_subnet":subnet,"dhcpd_enabled":false}}),
             false,
         );
-        let id = string(&created["resource"], "id").to_owned();
+        let id = string(&created, "resource_id").to_owned();
         let initial = self.owned_live(&id);
         assert!(
             initial["settings"]["vlan"] == vlan,
@@ -628,7 +659,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
         let deleted = self.write("networks_delete", json!({"target":id}), false);
         check();
         let recreated = self.write("undo", json!({"target":string(&deleted,"change_id")}), true);
-        let new_id = string(&recreated["resource"], "id").to_owned();
+        let new_id = string(&recreated, "resource_id").to_owned();
         assert!(new_id != id, "recreated ID did not change");
         assert!(
             !self.previous.contains(&new_id),
@@ -692,10 +723,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             .map(|effect| string(effect, "path"))
             .collect();
         assert!(paths.is_empty(), "VLAN update side effects: {paths:?}");
-        assert!(
-            updated["resource"]["id"] == id,
-            "missing update read-back ID"
-        );
+        assert!(updated["resource_id"] == id, "missing update read-back ID");
         let current = self.owned_live(id);
         assert!(
             current["settings"]["vlan"] == next_vlan,
@@ -799,11 +827,12 @@ pub fn run_with<F: FnMut(&str, Value, Duration) -> Reply>(
         last: WriteEnd::Never,
         interrupted,
         cleaning: false,
+        wait: &mut wait,
     };
     let result = catch_unwind(AssertUnwindSafe(|| run.sequence(interrupted)));
     if let Err(error) = result {
         if !matches!(run.last, WriteEnd::Never)
-            && catch_unwind(AssertUnwindSafe(|| run.cleanup(&mut wait, &mut emit))).is_err()
+            && catch_unwind(AssertUnwindSafe(|| run.cleanup(&mut emit))).is_err()
         {
             let target = run
                 .owned
@@ -850,6 +879,7 @@ mod guard_tests {
                 last: WriteEnd::Never,
                 interrupted: &AtomicBool::new(false),
                 cleaning: false,
+                wait: &mut |_| {},
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
                 run.write(
@@ -879,6 +909,7 @@ mod guard_tests {
             last: WriteEnd::Never,
             interrupted: &AtomicBool::new(false),
             cleaning: false,
+            wait: &mut |_| {},
         };
         assert!(
             catch_unwind(AssertUnwindSafe(|| run.write(

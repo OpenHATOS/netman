@@ -26,6 +26,7 @@ pub struct ChangeResult {
     pub change_id: Option<String>,
     pub status: Status,
     pub resource: Option<Value>,
+    pub resource_id: Option<String>,
     pub changes: Vec<FieldChange>,
     pub side_effects: Vec<FieldChange>,
     pub warnings: Vec<String>,
@@ -592,7 +593,7 @@ impl Engine {
                     .is_some_and(|c| c.new.action == Action::Create)
                 {
                     warnings.push("Created resource is already gone".into());
-                    return Ok(crate::undo::no_change(warnings));
+                    return Ok(crate::undo::no_change(warnings, Some(target.id.clone())));
                 }
                 return Err(Error::NotFound("target no longer exists".into()));
             }
@@ -606,7 +607,7 @@ impl Engine {
             // Use the freshly read resource, never the snapshot in the undo intent.
             i.patch = self.undo_live_patch(c, live, o, &mut warnings)?;
             if i.action == Action::Update && i.patch.is_empty() {
-                return Ok(crate::undo::no_change(warnings));
+                return Ok(crate::undo::no_change(warnings, Some(live.id.clone())));
             }
             validate_patch(&Value::Object(i.patch.clone()), "settings")?;
             clean_settings(&mut i.patch, schema)?;
@@ -655,6 +656,7 @@ impl Engine {
         let mut result = ChangeResult {
             change_id: None,
             status: Status::NoChange,
+            resource_id: before.as_ref().map(|r| r.id.clone()),
             resource: before
                 .as_ref()
                 .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets)),
@@ -791,7 +793,7 @@ impl Engine {
                 // The owned change task completes read-back even if the caller disconnects.
                 let read = self
                     .adapter
-                    .get(c.kind, c.vendor_id.as_deref().unwrap_or_default())
+                    .get_for_write(c.kind, c.vendor_id.as_deref().unwrap_or_default())
                     .await;
                 if let Ok(after) = read {
                     let after = after.map(|r| clean_resource(r, schema));
@@ -888,6 +890,10 @@ impl Engine {
         }
         result.change_id = Some(format_id(id));
         result.status = Status::Changed;
+        result.resource_id = c
+            .vendor_id
+            .clone()
+            .or_else(|| after.as_ref().map(|r| r.id.clone()));
         result.resource = after
             .as_ref()
             .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets));

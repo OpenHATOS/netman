@@ -377,6 +377,7 @@ async fn confirmed_write_with_failed_readback_is_succeeded() {
     let r = change(&e, json!({"vlan":30})).await.unwrap();
     assert_eq!(r.status, Status::Changed);
     assert!(r.warnings.iter().any(|w| w.contains("side effects")));
+    assert_eq!(serde_json::to_value(&r).unwrap()["resource_id"], "a");
     assert!(row(&e).finish.after.is_none());
     assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
     assert_eq!(row(&e).expected_after.unwrap()["vlan"], 30);
@@ -1157,6 +1158,7 @@ async fn undo_delete_recreates_and_warns_about_references() {
     let r = undo(&e, 1, ChangeOptions::default()).await.unwrap();
     let new = e.resolve(Kind::Networks, "Alpha").await.unwrap();
     assert_ne!(new.id, "a");
+    assert_eq!(json!(&r)["resource_id"], new.id);
     assert!(!new.settings.contains_key("id"));
     assert_eq!(
         e.store
@@ -1167,6 +1169,31 @@ async fn undo_delete_recreates_and_warns_about_references() {
         old.netman_id
     );
     assert!(r.warnings.iter().any(|w| w.contains("references")));
+}
+
+#[tokio::test]
+async fn undo_delete_keeps_recreated_id_when_readback_fails() {
+    let (e, f, _dir) = setup();
+    f.replace_settings("a", settings(json!({"name":"Alpha","vlan":20})));
+    let mut i = intent(json!({}));
+    i.action = Action::Delete;
+    e.change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    f.offline_after_write();
+    let result = undo(&e, 1, ChangeOptions::default()).await.unwrap();
+    let recorded = e.store.change(2).unwrap().unwrap();
+    let id = recorded.new.vendor_id.unwrap();
+    assert_ne!(id, "a");
+    assert_eq!(json!(&result)["resource_id"], id);
+    assert!(result.resource.is_none());
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("Read-back failed"))
+    );
+    assert_eq!(writes(&f), 2);
 }
 
 #[tokio::test]
@@ -1583,11 +1610,14 @@ async fn undo_create_without_readback_conflicts_on_writable_extras() {
     let mut create = intent(json!({"name":"Created"}));
     create.action = Action::Create;
     create.target = None;
-    e.change(create, &ChangeOptions::default(), origin())
+    let result = e
+        .change(create, &ChangeOptions::default(), origin())
         .await
         .unwrap();
     f.go_online();
     let created = row(&e);
+    assert!(result.resource.is_none());
+    assert_eq!(json!(result)["resource_id"], json!(created.new.vendor_id));
     assert!(created.finish.after.is_none());
     let id = created.new.vendor_id.unwrap();
     f.replace_settings(
