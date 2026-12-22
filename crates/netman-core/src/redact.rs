@@ -25,7 +25,7 @@ pub fn settings(s: &Settings, schema: &KindSchema) -> Settings {
         })
         .collect()
 }
-fn without_volatile_value(v: &Value, schema: &KindSchema) -> Value {
+pub(crate) fn without_volatile_value(v: &Value, schema: &KindSchema) -> Value {
     match v {
         Value::Object(map) => Value::Object(without_volatile(map, schema)),
         Value::Array(items) => Value::Array(

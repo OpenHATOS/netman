@@ -77,20 +77,27 @@ fn validate_patch(value: &Value, path: &str) -> Result<()> {
     }
     Ok(())
 }
-fn collect_secrets(value: &Value, schema: &KindSchema, secret: bool, out: &mut Vec<String>) {
+fn collect_secrets(
+    value: &Value,
+    schema: &KindSchema,
+    secret: bool,
+    out: &mut Vec<String>,
+    short: bool,
+) {
     match value {
         Value::Object(map) => {
             for (key, v) in map {
-                collect_secrets(v, schema, secret || matches(schema.secret, key), out);
+                collect_secrets(v, schema, secret || matches(schema.secret, key), out, short);
             }
         }
         Value::Array(items) => {
             for v in items {
-                collect_secrets(v, schema, secret, out);
+                collect_secrets(v, schema, secret, out, short);
             }
         }
-        Value::String(s) if secret && !s.is_empty() => out.push(s.clone()),
-        Value::Number(_) | Value::Bool(_) if secret => out.push(value.to_string()),
+        Value::String(s) if secret && !s.is_empty() && (s.chars().count() < 6) == short => {
+            out.push(s.clone());
+        }
         _ => {}
     }
 }
@@ -121,7 +128,6 @@ fn scrub_value(value: Value, schema: &KindSchema, secrets: &[String]) -> Value {
                 .collect(),
         ),
         Value::String(s) => Value::String(scrub(s, secrets)),
-        v if secrets.contains(&v.to_string()) => Value::String(redact::REDACTED.into()),
         v => v,
     }
 }
@@ -144,18 +150,77 @@ fn matching(actual: &Settings, requested: &Settings) -> bool {
         .iter()
         .all(|(k, v)| actual.get(k).is_some_and(|a| same(a, v)))
 }
+fn sent_patch(c: &NewChange) -> Settings {
+    c.requested
+        .iter()
+        .filter(|(key, value)| {
+            c.action != Action::Update
+                || !c
+                    .before
+                    .as_ref()
+                    .and_then(|r| r.settings.get(*key))
+                    .is_some_and(|actual| same(actual, value))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+fn clean_resource(mut resource: Resource, schema: &KindSchema) -> Resource {
+    resource.settings = redact::without_volatile(&resource.settings, schema);
+    resource.official = resource
+        .official
+        .as_ref()
+        .map(|s| redact::without_volatile(s, schema));
+    resource
+}
+fn clean_patch(value: Value, schema: &KindSchema, removed: &mut Vec<String>) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            let was_empty = map.is_empty();
+            let cleaned: Settings = map
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    if matches(schema.volatile, &key) {
+                        removed.push(key);
+                        None
+                    } else {
+                        clean_patch(value, schema, removed).map(|v| (key, v))
+                    }
+                })
+                .collect();
+            (was_empty || !cleaned.is_empty()).then_some(Value::Object(cleaned))
+        }
+        Value::Array(values) => {
+            let was_empty = values.is_empty();
+            let cleaned: Vec<_> = values
+                .into_iter()
+                .map(|v| clean_patch(v, schema, removed))
+                .collect();
+            (was_empty || cleaned.iter().any(Option::is_some)).then(|| {
+                Value::Array(
+                    cleaned
+                        .into_iter()
+                        .map(|v| v.unwrap_or(Value::Object(Settings::new())))
+                        .collect(),
+                )
+            })
+        }
+        v => Some(v),
+    }
+}
 fn effects(c: &NewChange, after: Option<&Resource>, schema: &KindSchema) -> Vec<FieldChange> {
+    let patch = sent_patch(c);
     match (&c.before, after) {
         (Some(before), Some(after)) => diff(&before.settings, &after.settings, schema)
             .into_iter()
-            .filter(|d| !c.requested.contains_key(&d.path))
+            .filter(|d| !patch.contains_key(&d.path))
             .collect(),
         _ => vec![],
     }
 }
-fn unknown(id: i64) -> Error {
+fn unknown(id: i64, warnings: Vec<String>) -> Error {
     Error::OutcomeUnknown {
         change_id: format_id(id),
+        warnings,
     }
 }
 fn result_not_stored(id: i64) -> Error {
@@ -163,9 +228,32 @@ fn result_not_stored(id: i64) -> Error {
         change_id: format_id(id),
     }
 }
-fn sanitized_error(mut e: VendorError, secrets: &[String]) -> Error {
-    e.message = scrub(e.message, secrets);
+fn vendor_message(message: String, secrets: &[String], short: &[String]) -> String {
+    // A short string is only sensitive when it appears as a whole word.
+    if short.iter().any(|secret| {
+        message.match_indices(secret).any(|(start, matched)| {
+            let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+            !message[..start].chars().next_back().is_some_and(word)
+                && !message[start + matched.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(word)
+        })
+    }) {
+        "Vendor message redacted".into()
+    } else {
+        scrub(message, secrets)
+    }
+}
+fn sanitized_error(mut e: VendorError, secrets: &[String], short: &[String]) -> Error {
+    e.message = vendor_message(e.message, secrets, short);
     Error::Vendor(e)
+}
+
+#[derive(Debug, Default)]
+pub struct SettleResult {
+    pub settled: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 impl Engine {
@@ -185,14 +273,14 @@ impl Engine {
 
     /// Resolve unsettled changes by reading the controller.
     /// # Errors
-    /// Returns an error if locking, storage, or controller access fails.
-    pub async fn settle(&self) -> Result<Vec<String>> {
+    /// Returns an error if locking or storage fails.
+    pub async fn settle(&self) -> Result<SettleResult> {
         let _lock = self.lock_change().await?;
         self.settle_locked().await
     }
 
-    async fn settle_locked(&self) -> Result<Vec<String>> {
-        let mut settled = vec![];
+    async fn settle_locked(&self) -> Result<SettleResult> {
+        let mut result = SettleResult::default();
         for c in self
             .store
             .unsettled(&self.scope.controller)?
@@ -204,12 +292,13 @@ impl Engine {
                 .ok()
                 .and_then(|t| chrono::Utc::now().signed_duration_since(t).to_std().ok())
                 .is_some_and(|age| age >= self.settle_delay);
-            let (outcome, after) = self.observe(&c.new, old_enough).await.map_err(|_| {
-                Error::Vendor(VendorError {
-                    message: "could not read unsettled change".into(),
-                    delivery: Delivery::NotSent,
-                })
-            })?;
+            let Ok((outcome, after)) = self.observe(&c.new, old_enough).await else {
+                result.warnings.push(format!(
+                    "Could not read unsettled change {}",
+                    format_id(c.id)
+                ));
+                continue;
+            };
             if outcome == Outcome::Unknown {
                 if c.finish.outcome == Outcome::Pending {
                     self.store.finish(
@@ -224,27 +313,26 @@ impl Engine {
                 }
                 continue;
             }
-            let side_effects = effects(&c.new, after.as_ref(), self.schema(c.new.kind));
-            self.store.finish(
+            self.store.finish_settled(
                 c.id,
                 &Finish {
                     outcome,
                     after,
-                    side_effects,
+                    side_effects: vec![],
                     error: c.finish.error,
                 },
             )?;
-            settled.push(format_id(c.id));
+            result.settled.push(format_id(c.id));
         }
-        Ok(settled)
+        Ok(result)
     }
-
     async fn observe(
         &self,
         c: &NewChange,
         allow_failed: bool,
     ) -> std::result::Result<(Outcome, Option<Resource>), VendorError> {
-        let (success, failed, after) = if c.action == Action::Create {
+        let patch = sent_patch(c);
+        let (success, failed, after) = if c.action == Action::Create && c.vendor_id.is_none() {
             let mut found = self
                 .adapter
                 .list(c.kind)
@@ -259,22 +347,29 @@ impl Engine {
                 .adapter
                 .get(c.kind, c.vendor_id.as_deref().unwrap_or_default())
                 .await?;
+            let after = after.map(|r| clean_resource(r, self.schema(c.kind)));
             let success = if c.action == Action::Delete {
                 after.is_none()
+            } else if c.action == Action::Create {
+                after
+                    .as_ref()
+                    .is_some_and(|r| Some(r.id.as_str()) == c.vendor_id.as_deref())
             } else {
                 after
                     .as_ref()
-                    .is_some_and(|r| matching(&r.settings, &c.requested))
+                    .is_some_and(|r| matching(&r.settings, &patch))
             };
             let failed = match (&c.before, &after) {
-                (Some(before), Some(after)) if c.action == Action::Update => c
-                    .requested
-                    .keys()
-                    .all(|k| match (before.settings.get(k), after.settings.get(k)) {
-                        (Some(a), Some(b)) => same(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    }),
+                (_, None) if c.action == Action::Create => true,
+                (Some(before), Some(after)) if c.action == Action::Update => {
+                    patch
+                        .keys()
+                        .all(|k| match (before.settings.get(k), after.settings.get(k)) {
+                            (Some(a), Some(b)) => same(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        })
+                }
                 (Some(before), Some(after)) => before.settings == after.settings,
                 _ => false,
             };
@@ -288,7 +383,7 @@ impl Engine {
             } else {
                 Outcome::Unknown
             },
-            after,
+            after.map(|r| clean_resource(r, self.schema(c.kind))),
         ))
     }
 
@@ -297,7 +392,7 @@ impl Engine {
     #[allow(dead_code, clippy::too_many_lines)]
     pub(crate) async fn change(
         &self,
-        i: Intent,
+        mut i: Intent,
         o: &ChangeOptions,
         origin: Origin,
     ) -> Result<ChangeResult> {
@@ -310,18 +405,78 @@ impl Engine {
         } else {
             Some(self.lock_change().await?)
         };
-        if !o.dry_run {
-            self.settle_locked().await?;
-        }
         let schema = self.schema(i.kind);
+        let mut removed = vec![];
+        let patch = clean_patch(
+            Value::Object(std::mem::take(&mut i.patch)),
+            schema,
+            &mut removed,
+        );
+        i.patch = patch
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if i.patch.is_empty() && !removed.is_empty() {
+            return Err(Error::Usage(format!(
+                "volatile fields: {}",
+                removed.join(", ")
+            )));
+        }
+        let mut warnings = if o.dry_run {
+            vec![]
+        } else {
+            self.settle_locked().await?.warnings
+        };
+        if !o.dry_run {
+            for old in self
+                .store
+                .unsettled(&self.scope.controller)?
+                .into_iter()
+                .filter(|old| old.new.scope == self.scope && old.new.kind == i.kind)
+            {
+                let name = i
+                    .target
+                    .as_ref()
+                    .map(|r| r.name.as_str())
+                    .or_else(|| i.patch.get("name").and_then(Value::as_str));
+                let same_target =
+                    i.target.as_ref().is_some_and(|target| {
+                        old.new.vendor_id.as_deref() == Some(target.id.as_str())
+                    }) || ((i.action == Action::Create || old.new.action == Action::Create)
+                        && name == Some(old.new.name.as_str()));
+                if same_target {
+                    let reason = format!("Earlier change {} is unsettled", format_id(old.id));
+                    if !o.force {
+                        return Err(Error::Refused {
+                            reasons: vec![reason],
+                        });
+                    }
+                    warnings.push(reason);
+                }
+            }
+        }
         let mut secrets = vec![];
-        collect_secrets(&Value::Object(i.patch.clone()), schema, false, &mut secrets);
+        let mut short = vec![];
+        collect_secrets(
+            &Value::Object(i.patch.clone()),
+            schema,
+            false,
+            &mut short,
+            true,
+        );
+        collect_secrets(
+            &Value::Object(i.patch.clone()),
+            schema,
+            false,
+            &mut secrets,
+            false,
+        );
         if let Some(target) = &i.target {
             collect_secrets(
                 &Value::Object(target.settings.clone()),
                 schema,
                 false,
                 &mut secrets,
+                false,
             );
         }
         let before = if let Some(target) = &i.target {
@@ -329,7 +484,8 @@ impl Engine {
                 self.adapter
                     .get(i.kind, &target.id)
                     .await
-                    .map_err(|e| sanitized_error(e, &secrets))?
+                    .map_err(|e| sanitized_error(e, &secrets, &short))?
+                    .map(|r| clean_resource(r, schema))
                     .ok_or_else(|| Error::NotFound("target no longer exists".into()))?,
             )
         } else {
@@ -337,13 +493,20 @@ impl Engine {
         };
         let empty = Settings::new();
         let live = before.as_ref().map_or(&empty, |r| &r.settings);
-        collect_secrets(&Value::Object(live.clone()), schema, false, &mut secrets);
+        collect_secrets(
+            &Value::Object(live.clone()),
+            schema,
+            false,
+            &mut secrets,
+            false,
+        );
         if let Some(official) = before.as_ref().and_then(|r| r.official.as_ref()) {
             collect_secrets(
                 &Value::Object(official.clone()),
                 schema,
                 false,
                 &mut secrets,
+                false,
             );
         }
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -355,15 +518,6 @@ impl Engine {
             planned.extend(i.patch.clone());
         }
         let changes = visible_changes(&diff(live, &planned, schema), schema, &secrets);
-        let send_patch: Settings = i
-            .patch
-            .iter()
-            .filter(|(key, value)| {
-                i.action != Action::Update
-                    || !live.get(*key).is_some_and(|actual| same(actual, value))
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
         let mut result = ChangeResult {
             change_id: None,
             status: Status::NoChange,
@@ -372,7 +526,7 @@ impl Engine {
                 .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets)),
             changes,
             side_effects: vec![],
-            warnings: vec![],
+            warnings,
             undoable: false,
         };
         let name = i
@@ -389,7 +543,11 @@ impl Engine {
             kind: i.kind,
             vendor_id: before.as_ref().map(|r| r.id.clone()),
             name,
-            inputs: scrub_value(i.inputs, schema, &secrets),
+            inputs: scrub_value(
+                redact::without_volatile_value(&i.inputs, schema),
+                schema,
+                &secrets,
+            ),
             requested: i.patch,
             before,
             existing_ids: vec![],
@@ -397,7 +555,8 @@ impl Engine {
             forced: o.force,
             undoes: i.undoes,
         };
-        if c.action == Action::Update && result.changes.is_empty() {
+        let send_patch = sent_patch(&c);
+        if c.action == Action::Update && send_patch.is_empty() {
             if let Some(id) = &c.vendor_id
                 && let Some(expected) = self.store.expected(&self.scope, c.kind, id)?
                 && expected
@@ -428,17 +587,22 @@ impl Engine {
                 patch: &send_patch,
             })
             .await
-            .map_err(|e| sanitized_error(e, &secrets))?
+            .map_err(|e| sanitized_error(e, &secrets, &short))?
         {
             GuardFinding::Safe => {}
             GuardFinding::Risky(reasons) => {
-                let reasons: Vec<_> = reasons.into_iter().map(|r| scrub(r, &secrets)).collect();
+                let reasons: Vec<_> = reasons
+                    .into_iter()
+                    .map(|r| vendor_message(r, &secrets, &short))
+                    .collect();
                 if !o.force && !o.dry_run {
                     return Err(Error::Refused { reasons });
                 }
                 result.warnings.extend(reasons);
             }
-            GuardFinding::PathUnknown(reason) => result.warnings.push(scrub(reason, &secrets)),
+            GuardFinding::PathUnknown(reason) => result
+                .warnings
+                .push(vendor_message(reason, &secrets, &short)),
         }
         if o.dry_run {
             result.status = Status::DryRun;
@@ -449,7 +613,7 @@ impl Engine {
                 .adapter
                 .list(c.kind)
                 .await
-                .map_err(|e| sanitized_error(e, &secrets))?
+                .map_err(|e| sanitized_error(e, &secrets, &short))?
                 .into_iter()
                 .map(|r| r.id)
                 .collect();
@@ -468,30 +632,47 @@ impl Engine {
                 .await
                 .map(|()| None),
         };
-        let (outcome, after, error, vendor_id) = match sent {
+        let (outcome, after, error) = match sent {
             Ok(vendor_id) => {
+                if let Some(vendor_id) = vendor_id {
+                    self.store
+                        .record_created_id(id, &vendor_id)
+                        .map_err(|_| result_not_stored(id))?;
+                    c.vendor_id = Some(vendor_id);
+                }
+                // Task 10b will own this future so a dropped caller cannot cancel read-back.
                 let read = self
                     .adapter
-                    .get(
-                        c.kind,
-                        vendor_id
-                            .as_deref()
-                            .or(c.vendor_id.as_deref())
-                            .unwrap_or_default(),
-                    )
+                    .get(c.kind, c.vendor_id.as_deref().unwrap_or_default())
                     .await;
-                let after = if let Ok(after) = read {
-                    after
+                if let Ok(after) = read {
+                    let after = after.map(|r| clean_resource(r, schema));
+                    let warning = match (c.action, after.as_ref()) {
+                        (Action::Create, None) => Some("Created resource not found"),
+                        (Action::Update, None) => Some("Updated resource not found"),
+                        (Action::Create, Some(resource))
+                            if Some(resource.id.as_str()) != c.vendor_id.as_deref() =>
+                        {
+                            Some("Created resource ID did not match")
+                        }
+                        (Action::Delete, Some(_)) => Some("Resource still exists after delete"),
+                        _ => None,
+                    };
+                    if let Some(warning) = warning {
+                        result.warnings.push(warning.into());
+                        (Outcome::Unknown, after, Some(warning.into()))
+                    } else {
+                        (Outcome::Succeeded, after, None)
+                    }
                 } else {
                     result
                         .warnings
                         .push("Read-back failed; side effects are unknown".into());
-                    None
-                };
-                (Outcome::Succeeded, after, None, vendor_id)
+                    (Outcome::Succeeded, None, None)
+                }
             }
             Err(mut error) => {
-                error.message = scrub(error.message, &secrets);
+                error.message = vendor_message(error.message, &secrets, &short);
                 if error.delivery != Delivery::Unknown {
                     self.store
                         .finish(
@@ -503,19 +684,28 @@ impl Engine {
                                 error: Some(error.message.clone()),
                             },
                         )
-                        .map_err(|_| result_not_stored(id))?;
+                        .map_err(|_| {
+                            Error::Storage(format!(
+                                "Failed result for {} could not be stored; nothing was changed",
+                                format_id(id)
+                            ))
+                        })?;
                     return Err(Error::Vendor(error));
                 }
                 let (outcome, after) = self
                     .observe(&c, false)
                     .await
                     .unwrap_or((Outcome::Unknown, None));
-                (outcome, after, Some(error.message), None)
+                (outcome, after, Some(error.message))
             }
         };
-        let side_effects = effects(&c, after.as_ref(), schema);
+        let side_effects = if outcome == Outcome::Succeeded {
+            effects(&c, after.as_ref(), schema)
+        } else {
+            vec![]
+        };
         if let Some(after) = &after {
-            for (key, value) in &c.requested {
+            for (key, value) in &send_patch {
                 if !after
                     .settings
                     .get(key)
@@ -528,7 +718,7 @@ impl Engine {
             }
         }
         self.store
-            .finish_with_vendor_id(
+            .finish(
                 id,
                 &Finish {
                     outcome,
@@ -536,11 +726,10 @@ impl Engine {
                     side_effects: side_effects.clone(),
                     error,
                 },
-                vendor_id.as_deref(),
             )
             .map_err(|_| result_not_stored(id))?;
         if outcome != Outcome::Succeeded {
-            return Err(unknown(id));
+            return Err(unknown(id, result.warnings));
         }
         result.change_id = Some(format_id(id));
         result.status = Status::Changed;

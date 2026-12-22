@@ -8,6 +8,16 @@ use crate::{
 use async_trait::async_trait;
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(test)]
+#[derive(Default)]
+enum Readback {
+    #[default]
+    Normal,
+    WrongAfterWrite,
+    Missing,
+    Present(Resource),
+}
+
 struct State {
     resources: Vec<Resource>,
     fail_next: Option<VendorError>,
@@ -20,6 +30,14 @@ struct State {
     #[cfg(test)]
     reject_operations: bool,
     next_id: u64,
+    #[cfg(test)]
+    last_guard_patch: Settings,
+    #[cfg(test)]
+    last_write_patch: Settings,
+    #[cfg(test)]
+    fail_get_id: Option<String>,
+    #[cfg(test)]
+    readback: Readback,
 }
 
 pub struct FakeAdapter {
@@ -45,6 +63,14 @@ impl FakeAdapter {
                 #[cfg(test)]
                 reject_operations: false,
                 next_id: 0,
+                #[cfg(test)]
+                last_guard_patch: Settings::new(),
+                #[cfg(test)]
+                last_write_patch: Settings::new(),
+                #[cfg(test)]
+                fail_get_id: None,
+                #[cfg(test)]
+                readback: Readback::Normal,
             }),
             calls: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -95,6 +121,36 @@ impl FakeAdapter {
     #[cfg(test)]
     pub(crate) fn offline_after_write(&self) {
         self.state().offline_after_write = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_settings(&self, id: &str, settings: Settings) {
+        let mut state = self.state();
+        let resource = state.resources.iter_mut().find(|r| r.id == id).unwrap();
+        if let Some(name) = settings.get("name").and_then(serde_json::Value::as_str) {
+            resource.name = name.into();
+        }
+        resource.settings = settings;
+    }
+    #[cfg(test)]
+    pub(crate) fn add_resource(&self, resource: Resource) {
+        self.state().resources.push(resource);
+    }
+    #[cfg(test)]
+    pub(crate) fn last_guard_patch(&self) -> Settings {
+        self.state().last_guard_patch.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn last_write_patch(&self) -> Settings {
+        self.state().last_write_patch.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_get_for(&self, id: &str) {
+        self.state().fail_get_id = Some(id.into());
+    }
+    #[cfg(test)]
+    pub(crate) fn wrong_readback_after_write(&self) {
+        self.state().readback = Readback::WrongAfterWrite;
     }
 
     fn call(&self, name: &str) -> Result<MutexGuard<'_, State>, VendorError> {
@@ -210,8 +266,21 @@ impl Adapter for FakeAdapter {
             .collect())
     }
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError> {
-        Ok(self
-            .call("get")?
+        let state = self.call("get")?;
+        #[cfg(test)]
+        let mut state = state;
+        #[cfg(test)]
+        {
+            if state.fail_get_id.as_deref() == Some(id) {
+                return Err(missing());
+            }
+            match std::mem::take(&mut state.readback) {
+                Readback::Missing => return Ok(None),
+                Readback::Present(resource) => return Ok(Some(resource)),
+                readback => state.readback = readback,
+            }
+        }
+        Ok(state
             .resources
             .iter()
             .find(|r| r.kind == kind && r.id == id)
@@ -237,11 +306,19 @@ impl Adapter for FakeAdapter {
             settings: settings.clone(),
             official: None,
         });
+        #[cfg(test)]
+        if matches!(state.readback, Readback::WrongAfterWrite) {
+            state.readback = Readback::Missing;
+        }
         completed(&mut state)?;
         Ok(id)
     }
     async fn update(&self, current: &Resource, patch: &Settings) -> Result<(), VendorError> {
         let mut state = self.call("update")?;
+        #[cfg(test)]
+        {
+            state.last_write_patch = patch.clone();
+        }
         let keys = state.drop_keys.clone();
         let resource = state
             .resources
@@ -259,6 +336,10 @@ impl Adapter for FakeAdapter {
         {
             resource.name = name.into();
         }
+        #[cfg(test)]
+        if matches!(state.readback, Readback::WrongAfterWrite) {
+            state.readback = Readback::Missing;
+        }
         completed(&mut state)
     }
     async fn delete(&self, current: &Resource) -> Result<(), VendorError> {
@@ -268,11 +349,24 @@ impl Adapter for FakeAdapter {
             .iter()
             .position(|r| r.kind == current.kind && r.id == current.id)
             .ok_or_else(missing)?;
+        #[cfg(test)]
+        if matches!(state.readback, Readback::WrongAfterWrite) {
+            state.readback = Readback::Present(state.resources[index].clone());
+        }
         state.resources.remove(index);
         completed(&mut state)
     }
-    async fn guard(&self, _planned: &Planned<'_>) -> Result<GuardFinding, VendorError> {
-        Ok(self.call("guard")?.guard.clone())
+    async fn guard(&self, planned: &Planned<'_>) -> Result<GuardFinding, VendorError> {
+        #[cfg(not(test))]
+        let _ = planned;
+        let state = self.call("guard")?;
+        #[cfg(test)]
+        let mut state = state;
+        #[cfg(test)]
+        {
+            state.last_guard_patch = planned.patch.clone();
+        }
+        Ok(state.guard.clone())
     }
 }
 

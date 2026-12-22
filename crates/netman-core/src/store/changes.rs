@@ -225,15 +225,32 @@ impl Store {
     /// # Errors
     /// Returns an error if the change is missing, invalid or storage fails.
     pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
-        self.finish_with_vendor_id(id, f, None)
+        self.finish_record(id, f, false)
     }
 
-    pub(crate) fn finish_with_vendor_id(
-        &self,
-        id: i64,
-        f: &Finish,
-        vendor_id: Option<&str>,
-    ) -> Result<()> {
+    pub(crate) fn finish_settled(&self, id: i64, f: &Finish) -> Result<()> {
+        self.finish_record(id, f, true)
+    }
+
+    pub(crate) fn record_created_id(&self, id: i64, vendor_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut c = read(&tx, id)?.ok_or_else(|| Error::Storage("change not found".into()))?;
+        if c.new.action != Action::Create || c.finish.outcome != Outcome::Pending {
+            return Err(Error::Storage("change is not a pending create".into()));
+        }
+        c.new.vendor_id = Some(vendor_id.into());
+        tx.execute(
+            "UPDATE changes SET record=?1 WHERE id=?2",
+            params![encode(&c)?, id],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
+    fn finish_record(&self, id: i64, f: &Finish, delayed: bool) -> Result<()> {
         if f.outcome == Outcome::Pending {
             return Err(Error::Storage(
                 "cannot finish a change with a pending outcome".into(),
@@ -249,13 +266,14 @@ impl Store {
         }
         c.finish = f.clone();
         if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
-            c.new.vendor_id = vendor_id
-                .map(str::to_owned)
-                .or_else(|| f.after.as_ref().map(|resource| resource.id.clone()))
+            c.new.vendor_id = f
+                .after
+                .as_ref()
+                .map(|resource| resource.id.clone())
                 .or(c.new.vendor_id);
         }
         if f.outcome == Outcome::Succeeded {
-            expected::apply(&tx, &mut c)?;
+            expected::apply(&tx, &mut c, delayed)?;
         }
         tx.execute(
             "UPDATE changes SET outcome=?1,record=?2 WHERE id=?3",

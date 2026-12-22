@@ -81,7 +81,7 @@ fn record(
     };
     save(conn, &c.new.scope, c.new.kind, &expected)
 }
-pub(super) fn apply(conn: &Connection, c: &mut Change) -> Result<()> {
+pub(super) fn apply(conn: &Connection, c: &mut Change, delayed: bool) -> Result<()> {
     let id = vendor_id(c)?.to_owned();
     let old = prior(conn, c, &id)?;
     let settings = if c.new.action == Action::Delete {
@@ -106,12 +106,15 @@ pub(super) fn apply(conn: &Connection, c: &mut Change) -> Result<()> {
                 .as_ref()
                 .map_or_else(Settings::new, |r| r.settings.clone())
         };
-        for (key, requested) in &c.new.requested {
-            let value = after
-                .and_then(|r| r.settings.get(key))
-                .filter(|actual| same(actual, requested))
-                .unwrap_or(requested);
-            settings.insert(key.clone(), value.clone());
+        // A delayed observation is the initial baseline of an untracked resource.
+        if !delayed || after.is_none() || old.as_ref().and_then(|e| e.settings.as_ref()).is_some() {
+            for (key, requested) in &c.new.requested {
+                let value = after
+                    .and_then(|r| r.settings.get(key))
+                    .filter(|actual| same(actual, requested))
+                    .unwrap_or(requested);
+                settings.insert(key.clone(), value.clone());
+            }
         }
         Some(settings)
     };

@@ -238,9 +238,9 @@ async fn lost_connection_is_unknown_then_settles() {
     );
     assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
     f.go_online();
-    assert_eq!(e.settle().await.unwrap(), Vec::<String>::new());
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
     let e = e.with_settle_delay(Duration::ZERO);
-    assert_eq!(e.settle().await.unwrap(), ["chg_0001"]);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
     assert_eq!(row(&e).finish.outcome, Outcome::Failed);
     assert_eq!(writes(&f), 1);
 }
@@ -255,7 +255,11 @@ async fn unclear_state_stays_unknown() {
         .insert("vlan".into(), json!(10));
     e.store.insert_pending(&c).unwrap();
     assert_eq!(
-        e.with_settle_delay(Duration::ZERO).settle().await.unwrap(),
+        e.with_settle_delay(Duration::ZERO)
+            .settle()
+            .await
+            .unwrap()
+            .settled,
         Vec::<String>::new()
     );
     assert_eq!(writes(&f), 0);
@@ -266,7 +270,7 @@ async fn pending_from_an_earlier_run_is_settled_at_start() {
     let mut c = seed(&e);
     c.requested = settings(json!({"vlan":20}));
     e.store.insert_pending(&c).unwrap();
-    assert_eq!(e.settle().await.unwrap(), ["chg_0001"]);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
     assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
     assert_eq!(writes(&f), 0);
 }
@@ -397,7 +401,7 @@ async fn failed_finish_preserves_pending_row() {
     assert!(err.to_string().contains("could not be stored"));
     assert_eq!(row(&e).finish.outcome, Outcome::Pending);
     e.store.read_only_for_test(false);
-    assert_eq!(e.settle().await.unwrap(), ["chg_0001"]);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
     assert_eq!(writes(&f), 1);
 }
 #[tokio::test]
@@ -451,7 +455,11 @@ async fn ambiguous_create_stays_unknown() {
         f.create(Kind::Networks, &c.requested).await.unwrap();
     }
     assert_eq!(
-        e.with_settle_delay(Duration::ZERO).settle().await.unwrap(),
+        e.with_settle_delay(Duration::ZERO)
+            .settle()
+            .await
+            .unwrap()
+            .settled,
         Vec::<String>::new()
     );
     assert_eq!(writes(&f), 2);
@@ -472,9 +480,13 @@ async fn lost_reply_before_application_stays_unknown_until_delay() {
         5
     );
     assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
-    assert_eq!(e.settle().await.unwrap(), Vec::<String>::new());
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
     assert_eq!(
-        e.with_settle_delay(Duration::ZERO).settle().await.unwrap(),
+        e.with_settle_delay(Duration::ZERO)
+            .settle()
+            .await
+            .unwrap()
+            .settled,
         ["chg_0001"]
     );
     assert_eq!(writes(&f), 1);
@@ -494,7 +506,355 @@ async fn lost_connection_after_application_settles_succeeded() {
     );
     assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
     f.go_online();
-    assert_eq!(e.settle().await.unwrap(), ["chg_0001"]);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
     assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn volatile_fields_never_enter_guard_send_or_store() {
+    let (e, f, _dir) = setup();
+    f.replace_settings(
+        "a",
+        settings(json!({"vlan":20,"stat_old":1,"nested":[{"stat_rx":2,"keep":true}]})),
+    );
+    let r = change(
+        &e,
+        json!({"vlan":30,"stat_new":3,"nested":[{"stat_tx":4,"keep":false}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, Status::Changed);
+    let expected = settings(json!({"vlan":30,"nested":[{"keep":false}]}));
+    assert_eq!(f.last_guard_patch(), expected);
+    assert_eq!(f.last_write_patch(), expected);
+    assert!(!json!(row(&e)).to_string().contains("stat_"));
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn volatile_only_patch_is_usage_error() {
+    let (e, f, _dir) = setup();
+    let err = change(&e, json!({"nested":{"stat_rx":1},"stat_tx":2}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err,Error::Usage(s) if s.contains("stat_rx") && s.contains("stat_tx")));
+    assert_eq!(writes(&f), 0);
+    assert!(e.store.change(1).unwrap().is_none());
+}
+#[tokio::test]
+async fn ordinary_values_survive_secret_redaction() {
+    let (e, f, _dir) = setup();
+    let short = "a";
+    let long = "invented-value";
+    let r=change(&e,json!({"x_has_ssh_hostkey":true,"x_number":20,"x_short":short,"x_long":long,"label":"data","enabled":true,"count":20})).await.unwrap();
+    let v = json!(r);
+    assert_eq!(v["resource"]["settings"]["enabled"], true);
+    assert_eq!(v["resource"]["settings"]["count"], 20);
+    assert_eq!(v["resource"]["settings"]["label"], "data");
+    assert_eq!(v["resource"]["settings"]["x_short"], "[redacted]");
+    assert!(!v.to_string().contains(long));
+    assert_eq!(row(&e).new.inputs["enabled"], true);
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn short_patch_secret_in_vendor_message_is_hidden() {
+    let (e, f, _dir) = setup();
+    let short = "ab";
+    f.before_write({
+        let f = Arc::downgrade(&f);
+        move || {
+            f.upgrade().unwrap().fail_next(VendorError {
+                message: format!("refused {short} value"),
+                delivery: Delivery::Rejected,
+            });
+        }
+    });
+    let err = change(&e, json!({"x_short":short})).await.unwrap_err();
+    assert!(!err.to_string().contains("refused"));
+    assert!(!row(&e).finish.error.unwrap().contains("refused"));
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn unreadable_old_change_warns_and_other_rows_settle() {
+    let (e, f, _dir) = setup();
+    let mut old = seed(&e);
+    old.vendor_id = Some("b".into());
+    e.store.insert_pending(&old).unwrap();
+    let mut landed = seed(&e);
+    landed.vendor_id = Some("c".into());
+    landed.requested = settings(json!({"vlan":30}));
+    f.add_resource(Resource {
+        id: "c".into(),
+        settings: landed.requested.clone(),
+        ..resource()
+    });
+    e.store.insert_pending(&landed).unwrap();
+    f.fail_get_for("b");
+    let r = change(&e, json!({"vlan":40})).await.unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("chg_0001")));
+    assert_eq!(row(&e).finish.outcome, Outcome::Pending);
+    assert_eq!(
+        e.store.change(2).unwrap().unwrap().finish.outcome,
+        Outcome::Succeeded
+    );
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn unresolved_same_target_requires_force() {
+    let (e, f, _dir) = setup();
+    e.store.insert_pending(&seed(&e)).unwrap();
+    let err = change(&e, json!({"vlan":40})).await.unwrap_err();
+    assert!(err.to_string().contains("chg_0001"));
+    assert_eq!(writes(&f), 0);
+    let r = e
+        .change(
+            intent(json!({"vlan":40})),
+            &ChangeOptions {
+                force: true,
+                ..Default::default()
+            },
+            origin(),
+        )
+        .await
+        .unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("chg_0001")));
+    assert_eq!(writes(&f), 1);
+}
+async fn wrong_readback(action: Action) {
+    let (e, f, _dir) = setup();
+    let mut i = intent(json!({"name":"Beta","vlan":30}));
+    i.action = action;
+    if action == Action::Create {
+        i.target = None;
+    }
+    f.wrong_readback_after_write();
+    let err = e
+        .change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    assert!(
+        err.details()["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+    );
+    let c = row(&e);
+    assert_eq!(c.finish.outcome, Outcome::Unknown);
+    assert!(c.expected_after.is_none());
+    if action == Action::Create {
+        assert_eq!(c.new.vendor_id.as_deref(), Some("fake-1"));
+        f.replace_settings("fake-1", settings(json!({"name":"Renamed","vlan":30})));
+        assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+    }
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn confirmed_create_missing_is_unknown() {
+    wrong_readback(Action::Create).await;
+}
+#[tokio::test]
+async fn confirmed_update_missing_is_unknown() {
+    wrong_readback(Action::Update).await;
+}
+#[tokio::test]
+async fn confirmed_delete_still_present_is_unknown() {
+    wrong_readback(Action::Delete).await;
+}
+#[tokio::test]
+async fn delayed_settle_uses_sent_keys_and_preserves_external_edits() {
+    let (e, f, _dir) = setup();
+    f.apply_then_fail(failure(Delivery::Unknown));
+    f.offline_after_write();
+    assert_eq!(
+        change(&e, json!({"vlan":20,"upnp":false}))
+            .await
+            .unwrap_err()
+            .exit_code(),
+        5
+    );
+    f.go_online();
+    f.replace_settings(
+        "a",
+        settings(json!({"vlan":40,"upnp":false,"extra":"external"})),
+    );
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+    let c = row(&e);
+    assert_eq!(
+        c.finish.side_effects,
+        Vec::<crate::diff::FieldChange>::new()
+    );
+    assert_eq!(
+        c.expected_after.unwrap(),
+        settings(json!({"vlan":40,"upnp":false,"extra":"external"}))
+    );
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn delayed_settle_does_not_revert_unrelated_external_edits() {
+    let (e, f, _dir) = setup();
+    f.apply_then_fail(failure(Delivery::Unknown));
+    f.offline_after_write();
+    assert_eq!(
+        change(&e, json!({"vlan":30}))
+            .await
+            .unwrap_err()
+            .exit_code(),
+        5
+    );
+    f.go_online();
+    f.replace_settings("a", settings(json!({"vlan":30,"upnp":false})));
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+    let c = row(&e);
+    assert_eq!(
+        c.finish.side_effects,
+        Vec::<crate::diff::FieldChange>::new()
+    );
+    assert_eq!(c.expected_after.unwrap()["upnp"], false);
+    assert_eq!(writes(&f), 1);
+}
+#[tokio::test]
+async fn failed_not_sent_result_storage_error_says_nothing_changed() {
+    for delivery in [Delivery::NotSent, Delivery::Rejected] {
+        let (e, f, _dir) = setup();
+        let store = e.store.clone();
+        f.before_write({
+            let f = Arc::downgrade(&f);
+            move || {
+                store.read_only_for_test(true);
+                f.upgrade().unwrap().fail_next(failure(delivery));
+            }
+        });
+        let err = change(&e, json!({"vlan":30})).await.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("nothing was changed"));
+        assert_eq!(row(&e).finish.outcome, Outcome::Pending);
+        assert_eq!(writes(&f), 1);
+    }
+}
+#[tokio::test]
+async fn lost_delete_reply_settles_on_both_sides_of_delay() {
+    for landed in [true, false] {
+        let (e, f, _dir) = setup();
+        let mut i = intent(json!({}));
+        i.action = Action::Delete;
+        if landed {
+            f.apply_then_fail(failure(Delivery::Unknown));
+            f.offline_after_write();
+        } else {
+            f.before_write({
+                let f = Arc::downgrade(&f);
+                move || f.upgrade().unwrap().fail_next(failure(Delivery::Unknown))
+            });
+        }
+        assert_eq!(
+            e.change(i, &ChangeOptions::default(), origin())
+                .await
+                .unwrap_err()
+                .exit_code(),
+            5
+        );
+        f.go_online();
+        let settled = e.settle().await.unwrap().settled;
+        if landed {
+            assert_eq!(settled, ["chg_0001"]);
+            assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
+        } else {
+            assert_eq!(settled, Vec::<String>::new());
+            let e = e.with_settle_delay(Duration::ZERO);
+            assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+            assert_eq!(row(&e).finish.outcome, Outcome::Failed);
+        }
+        assert_eq!(writes(&f), 1);
+    }
+}
+
+#[tokio::test]
+async fn unreadable_same_target_refused_and_settle_reports_warning() {
+    let (e, f, _dir) = setup();
+    e.store.insert_pending(&seed(&e)).unwrap();
+    f.fail_get_for("a");
+    let result = e.settle().await.unwrap();
+    assert_eq!(result.settled, Vec::<String>::new());
+    assert!(result.warnings.iter().any(|w| w.contains("chg_0001")));
+    assert_eq!(row(&e).finish.outcome, Outcome::Pending);
+    let err = change(&e, json!({"vlan":40})).await.unwrap_err();
+    assert!(err.to_string().contains("chg_0001"));
+    assert_eq!(writes(&f), 0);
+}
+
+#[tokio::test]
+async fn unresolved_create_name_requires_force() {
+    let (e, f, _dir) = setup();
+    let mut old = seed(&e);
+    old.action = Action::Create;
+    old.before = None;
+    old.vendor_id = None;
+    old.name = "Beta".into();
+    old.requested = settings(json!({"name":"Beta"}));
+    e.store.insert_pending(&old).unwrap();
+    let mut i = intent(json!({"name":"Beta"}));
+    i.action = Action::Create;
+    i.target = None;
+    let err = e
+        .change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("chg_0001"));
+    assert_eq!(writes(&f), 0);
+}
+
+#[tokio::test]
+async fn unchanged_requested_field_is_still_a_side_effect_if_it_changes() {
+    let (e, f, _dir) = setup();
+    f.drop_on_update(&["upnp"]);
+    let r = change(&e, json!({"vlan":30,"upnp":true})).await.unwrap();
+    assert_eq!(r.side_effects[0].path, "upnp");
+    assert_eq!(f.last_write_patch(), settings(json!({"vlan":30})));
+    assert_eq!(row(&e).expected_after.unwrap()["upnp"], true);
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn volatile_fields_do_not_turn_matching_patch_into_write() {
+    let (e, f, _dir) = setup();
+    let r = change(&e, json!({"vlan":20,"stat_rx":99})).await.unwrap();
+    assert_eq!(r.status, Status::NoChange);
+    assert!(e.store.change(1).unwrap().is_none());
+    assert_eq!(writes(&f), 0);
+}
+
+#[tokio::test]
+async fn delayed_settle_updates_all_requested_keys_in_tracked_expected_state() {
+    let (e, f, _dir) = setup();
+    e.store
+        .record_state_only(
+            &seed(&e),
+            &settings(json!({"vlan":10,"upnp":true,"extra":"tracked"})),
+        )
+        .unwrap();
+    f.apply_then_fail(failure(Delivery::Unknown));
+    f.offline_after_write();
+    assert_eq!(
+        change(&e, json!({"vlan":20,"upnp":false}))
+            .await
+            .unwrap_err()
+            .exit_code(),
+        5
+    );
+    f.go_online();
+    f.replace_settings(
+        "a",
+        settings(json!({"vlan":40,"upnp":false,"extra":"external"})),
+    );
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
+    let c = e.store.change(2).unwrap().unwrap();
+    assert_eq!(
+        c.expected_after.unwrap(),
+        settings(json!({"vlan":20,"upnp":false,"extra":"tracked"}))
+    );
+    assert_eq!(
+        c.finish.side_effects,
+        Vec::<crate::diff::FieldChange>::new()
+    );
     assert_eq!(writes(&f), 1);
 }

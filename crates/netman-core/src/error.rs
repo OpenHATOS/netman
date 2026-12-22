@@ -37,7 +37,10 @@ pub enum Error {
     #[error("conflicting fields: {fields:?}")]
     Conflict { fields: Vec<String> },
     #[error("outcome unknown: {change_id}")]
-    OutcomeUnknown { change_id: String },
+    OutcomeUnknown {
+        change_id: String,
+        warnings: Vec<String>,
+    },
     #[error("change was sent but its result could not be stored: {change_id}")]
     ResultNotStored { change_id: String },
     #[error("refused: {reasons:?}")]
@@ -58,7 +61,11 @@ impl Error {
                 json!({"matches":matches.iter().map(|(id,name)| json!({"id":id,"name":name})).collect::<Vec<_>>()})
             }
             Self::Conflict { fields } => json!({"fields":fields}),
-            Self::OutcomeUnknown { change_id } | Self::ResultNotStored { change_id } => {
+            Self::OutcomeUnknown {
+                change_id,
+                warnings,
+            } if !warnings.is_empty() => json!({"change_id":change_id,"warnings":warnings}),
+            Self::OutcomeUnknown { change_id, .. } | Self::ResultNotStored { change_id } => {
                 json!({"change_id":change_id})
             }
             Self::Refused { reasons } => json!({"reasons":reasons}),
@@ -141,6 +148,7 @@ mod tests {
             (
                 Error::OutcomeUnknown {
                     change_id: String::new(),
+                    warnings: vec![],
                 },
                 "outcome_unknown",
                 5,
@@ -180,6 +188,7 @@ mod tests {
             (
                 Error::OutcomeUnknown {
                     change_id: "c1".into(),
+                    warnings: vec![],
                 },
                 json!({"change_id":"c1"}),
             ),
