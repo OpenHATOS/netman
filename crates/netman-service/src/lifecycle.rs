@@ -482,6 +482,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn waiting_write_refuses_reconfigured_address() {
+        let mut fixture = Fixture::new();
+        fixture.options.poll = Duration::from_millis(250);
+        let f = Arc::new(fixture);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        let (started, release) = fake.pause_next_write();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mut state = State::new(f.options.clone(), f.source.clone());
+        state.adapter = Some(fake.clone());
+        state.before_gate = Some(entered.clone());
+        let socket = listener(&f.socket).unwrap();
+        let service = tokio::spawn(run_inner(socket, state, Duration::from_secs(2)));
+        let client = f.clone();
+        let first = tokio::spawn(async move { client.request(change()).await });
+        entered.notified().await;
+        started.notified().await;
+        let client = f.clone();
+        let waiting = tokio::spawn(async move { client.request(change()).await });
+        entered.notified().await;
+        assert!(matches!(f.request(Body::Admin(Admin::ConfigSet { text: "[controllers.lab]\nvendor='unifi'\nurl='http://127.0.0.1:10'\napi_key_secret='lab-key'\n".into() })).await, WireResponse::Ok(_)));
+        release.notify_one();
+        assert!(matches!(first.await.unwrap(), WireResponse::Ok(_)));
+        assert!(
+            matches!(waiting.await.unwrap(), WireResponse::Err {exit_code: 4, message, ..} if message.contains("now points to a different address; nothing was sent"))
+        );
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "create")
+                .count(),
+            1
+        );
+        stop(&f).await;
+        service.await.unwrap().unwrap();
+    }
+
     async fn drain_test(release: bool, stop_signal: bool) {
         let mut fixture = Fixture::new();
         // Keep the presence deadline tolerant of parallel test scheduling.
@@ -714,6 +753,7 @@ mod tests {
         let store = Store::open(&f.options.db, &DbKey::from_bytes(*vault.db_key())).unwrap();
         let id = store
             .insert_pending(&NewChange {
+                address: None,
                 scope: Scope {
                     controller: "lab".into(),
                     site: "default".into(),

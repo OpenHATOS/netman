@@ -57,6 +57,8 @@ pub struct Origin {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewChange {
+    #[serde(default)]
+    pub address: Option<String>,
     pub scope: Scope,
     pub operation: String,
     pub action: Action,
@@ -73,6 +75,8 @@ pub struct NewChange {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finish {
+    #[serde(default)]
+    pub side_effects_unknown: Option<bool>,
     pub outcome: Outcome,
     pub after: Option<Resource>,
     #[serde(with = "stored_field_changes")]
@@ -169,6 +173,7 @@ fn pending(c: &NewChange) -> Change {
         trace_id: Uuid::new_v4().simple().to_string(),
         new: c.clone(),
         finish: Finish {
+            side_effects_unknown: None,
             outcome: Outcome::Pending,
             after: None,
             side_effects: vec![],
@@ -226,7 +231,8 @@ pub(super) const UNDONE_IDS_SQL: &str =
     "SELECT DISTINCT json_extract(record, '$.new.undoes') FROM changes
     WHERE controller=?1 AND outcome='succeeded'
       AND json_extract(record, '$.new.scope.site')=?2
-      AND json_extract(record, '$.new.undoes') IN (SELECT value FROM json_each(?3))";
+      AND json_extract(record, '$.new.undoes') IN (SELECT value FROM json_each(?3))
+      AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)";
 
 impl Store {
     /// Persist a pending change.
@@ -322,13 +328,19 @@ impl Store {
         tx.commit().map_err(storage)?;
         Ok(id)
     }
-    pub(crate) fn undone_by(&self, scope: &Scope, id: i64) -> Result<Option<i64>> {
+    pub(crate) fn undone_by(
+        &self,
+        scope: &Scope,
+        address: Option<&str>,
+        id: i64,
+    ) -> Result<Option<i64>> {
         self.lock()?
             .query_row(
                 "SELECT id FROM changes WHERE controller=?1 AND outcome='succeeded'
              AND json_extract(record, '$.new.scope.site')=?2
-             AND json_extract(record, '$.new.undoes')=?3 ORDER BY id DESC LIMIT 1",
-                params![scope.controller, scope.site, id],
+             AND json_extract(record, '$.new.undoes')=?3
+             AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4) ORDER BY id DESC LIMIT 1",
+                params![scope.controller, scope.site, id, address],
                 |row| row.get(0),
             )
             .optional()
@@ -338,13 +350,14 @@ impl Store {
     pub(crate) fn undone_ids(
         &self,
         scope: &Scope,
+        address: Option<&str>,
         ids: &[i64],
     ) -> Result<std::collections::HashSet<i64>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(UNDONE_IDS_SQL).map_err(storage)?;
         let rows = stmt
             .query_map(
-                params![scope.controller, scope.site, encode(&ids)?],
+                params![scope.controller, scope.site, encode(&ids)?, address],
                 |row| row.get(0),
             )
             .map_err(storage)?;
@@ -382,8 +395,9 @@ impl Store {
         list(
             &*self.lock()?,
             "SELECT id,record FROM changes WHERE controller=?1 AND kind=?2
-             AND json_extract(record, '$.new.scope.site')=?3",
-            params![c.scope.controller, c.kind.as_str(), c.scope.site],
+             AND json_extract(record, '$.new.scope.site')=?3
+             AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)",
+            params![c.scope.controller, c.kind.as_str(), c.scope.site, c.address],
         )
     }
 

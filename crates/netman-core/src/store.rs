@@ -135,7 +135,7 @@ impl Store {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|_| Error::Storage("cannot read database with this key".into()))?;
-        if version > 1 {
+        if version > 2 {
             return Err(Error::Storage(
                 "database requires a newer version of netman".into(),
             ));
@@ -153,6 +153,16 @@ impl Store {
         if version == 0 {
             tx.execute_batch(include_str!("store/schema.sql"))
                 .map_err(storage)?;
+        } else if version == 1 {
+            tx.execute_batch("ALTER TABLE resources RENAME TO legacy_resources;
+                CREATE TABLE resources (
+                    controller TEXT NOT NULL, site TEXT NOT NULL, address TEXT NOT NULL,
+                    kind TEXT NOT NULL, vendor_id TEXT NOT NULL, netman_id TEXT NOT NULL, settings TEXT,
+                    PRIMARY KEY (controller, site, address, kind, vendor_id)
+                );
+                INSERT INTO resources SELECT controller, site, '', kind, vendor_id, netman_id, settings FROM legacy_resources;
+                DROP TABLE legacy_resources;
+                PRAGMA user_version = 2;").map_err(storage)?;
         }
         // Install the index on both new databases and existing version-one databases.
         tx.execute_batch(

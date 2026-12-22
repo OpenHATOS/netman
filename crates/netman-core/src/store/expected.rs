@@ -17,9 +17,15 @@ pub struct Expected {
     pub vendor_id: String,
     pub settings: Option<Settings>,
 }
-fn read(conn: &Connection, scope: &Scope, kind: Kind, vendor_id: &str) -> Result<Option<Expected>> {
-    let row = conn.query_row("SELECT netman_id,settings FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4",
-        params![scope.controller, scope.site, kind.as_str(), vendor_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional().map_err(storage)?;
+fn read(
+    conn: &Connection,
+    scope: &Scope,
+    address: Option<&str>,
+    kind: Kind,
+    vendor_id: &str,
+) -> Result<Option<Expected>> {
+    let row = conn.query_row("SELECT netman_id,settings FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4 AND address IN (?5, '') ORDER BY address DESC LIMIT 1",
+        params![scope.controller, scope.site, kind.as_str(), vendor_id, address.unwrap_or_default()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional().map_err(storage)?;
     row.map(|(netman_id, settings)| {
         Ok(Expected {
             netman_id,
@@ -29,10 +35,16 @@ fn read(conn: &Connection, scope: &Scope, kind: Kind, vendor_id: &str) -> Result
     })
     .transpose()
 }
-fn save(conn: &Connection, scope: &Scope, kind: Kind, expected: &Expected) -> Result<()> {
-    conn.execute("INSERT INTO resources(controller,site,kind,vendor_id,netman_id,settings) VALUES (?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(controller,site,kind,vendor_id) DO UPDATE SET netman_id=excluded.netman_id, settings=excluded.settings",
-        params![scope.controller, scope.site, kind.as_str(), expected.vendor_id, expected.netman_id, expected.settings.as_ref().map(encode).transpose()?]).map_err(storage)?;
+fn save(
+    conn: &Connection,
+    scope: &Scope,
+    address: Option<&str>,
+    kind: Kind,
+    expected: &Expected,
+) -> Result<()> {
+    conn.execute("INSERT INTO resources(controller,site,kind,vendor_id,netman_id,settings,address) VALUES (?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT(controller,site,address,kind,vendor_id) DO UPDATE SET netman_id=excluded.netman_id, settings=excluded.settings",
+        params![scope.controller, scope.site, kind.as_str(), expected.vendor_id, expected.netman_id, expected.settings.as_ref().map(encode).transpose()?, address.unwrap_or_default()]).map_err(storage)?;
     Ok(())
 }
 fn vendor_id(c: &Change) -> Result<&str> {
@@ -52,18 +64,19 @@ fn prior(conn: &Connection, c: &Change, id: &str) -> Result<Option<Expected>> {
         && old.new.action == Action::Delete
         && old.finish.outcome == Outcome::Succeeded
         && old.new.scope == *scope
+        && (old.new.address.is_none() || old.new.address == c.new.address)
         && old.new.kind == kind
     {
         let old_id = vendor_id(&old)?;
-        if let Some(expected) = read(conn, scope, kind, old_id)?
+        if let Some(expected) = read(conn, scope, c.new.address.as_deref(), kind, old_id)?
             && expected.settings.is_none()
         {
-            conn.execute("DELETE FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4",
-                params![scope.controller, scope.site, kind.as_str(), old_id]).map_err(storage)?;
+            conn.execute("DELETE FROM resources WHERE controller=?1 AND site=?2 AND kind=?3 AND vendor_id=?4 AND address=?5",
+                params![scope.controller, scope.site, kind.as_str(), old_id, c.new.address.as_deref().unwrap_or_default()]).map_err(storage)?;
             return Ok(Some(expected));
         }
     }
-    read(conn, scope, kind, id)
+    read(conn, scope, c.new.address.as_deref(), kind, id)
 }
 fn record(
     conn: &Connection,
@@ -79,7 +92,13 @@ fn record(
         vendor_id: id,
         settings,
     };
-    save(conn, &c.new.scope, c.new.kind, &expected)
+    save(
+        conn,
+        &c.new.scope,
+        c.new.address.as_deref(),
+        c.new.kind,
+        &expected,
+    )
 }
 pub(super) fn apply(conn: &Connection, c: &mut Change, delayed: bool) -> Result<()> {
     let id = vendor_id(c)?.to_owned();
@@ -126,7 +145,13 @@ pub(super) fn state_only(
     settings: Option<Settings>,
 ) -> Result<()> {
     let id = vendor_id(c)?.to_owned();
-    let old = read(conn, &c.new.scope, c.new.kind, &id)?;
+    let old = read(
+        conn,
+        &c.new.scope,
+        c.new.address.as_deref(),
+        c.new.kind,
+        &id,
+    )?;
     record(conn, c, id, old, settings)
 }
 impl Store {
@@ -134,6 +159,15 @@ impl Store {
     /// # Errors
     /// Returns an error if storage fails.
     pub fn expected(&self, s: &Scope, kind: Kind, vendor_id: &str) -> Result<Option<Expected>> {
-        read(&*self.lock()?, s, kind, vendor_id)
+        self.expected_at(s, None, kind, vendor_id)
+    }
+    pub(crate) fn expected_at(
+        &self,
+        s: &Scope,
+        address: Option<&str>,
+        kind: Kind,
+        vendor_id: &str,
+    ) -> Result<Option<Expected>> {
+        read(&*self.lock()?, s, address, kind, vendor_id)
     }
 }

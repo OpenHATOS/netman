@@ -547,6 +547,19 @@ impl Vault {
         self.plaintext.database_created
     }
 
+    pub(crate) fn stage_interrupted_removal(&mut self) -> Result<()> {
+        self.refresh_keys()?;
+        if self
+            .plaintext
+            .enrolled_keys
+            .iter()
+            .any(|key| !contains_recipient(&self.keys.keys, key))
+        {
+            self.save(self.plaintext.clone())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_database_created(&mut self) -> Result<()> {
         if self.database_created() != Some(true) {
             let mut plaintext = self.plaintext.clone();
@@ -996,6 +1009,7 @@ mod tests {
         };
         store
             .insert_pending(&NewChange {
+                address: None,
                 scope: Scope {
                     controller: "lab".into(),
                     site: "test".into(),
@@ -1095,9 +1109,6 @@ mod tests {
             drop(store);
             let mut vault = Vault::unlock(&paths, &other).unwrap();
             let store = crate::database::open(&mut vault, &path).unwrap();
-            if step == 1 {
-                crate::database::remove_key(&mut vault, &store, first.serial).unwrap();
-            }
             assert!(store.change(id).unwrap().is_some());
             assert!(vault.next_db_key().is_none());
             assert!(Vault::unlock(&paths, &source).is_err());
@@ -1118,6 +1129,55 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn open_completes_interrupted_removal() {
+        use netman_core::store::{DbKey, Store};
+        for created in [Some(true), Some(false), None] {
+            let (dir, paths, source, first) = setup();
+            let (other, second) = key(2);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            vault.add_key(second.clone()).unwrap();
+            let old = DbKey::from_bytes(*vault.db_key());
+            let path = dir.path().join("db");
+            drop(Store::open(&path, &old).unwrap());
+            let mut plaintext = vault.plaintext.clone();
+            plaintext.database_created = created;
+            vault.save(plaintext).unwrap();
+            KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+            drop(vault);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            drop(crate::database::open(&mut vault, &path).unwrap());
+            assert!(Store::open(&path, &old).is_err(), "{created:?}");
+            assert!(
+                other
+                    .unlock(
+                        &KeyFile { keys: vec![second] },
+                        &fs::read(&paths.config).unwrap()
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_add_keeps_original_recipient() {
+        let (dir, paths, source, first) = setup();
+        let (_, second) = key(2);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let path = dir.path().join("db");
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        let id = record(&store);
+        drop(store);
+        vault.add_key(second).unwrap();
+        // Addition replaces the ciphertext before installing the expanded key list.
+        KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+        drop(vault);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        assert!(store.change(id).unwrap().is_some());
+        assert!(Vault::unlock(&paths, &source).is_ok());
     }
 
     #[test]

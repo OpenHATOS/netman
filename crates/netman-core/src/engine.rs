@@ -17,6 +17,7 @@ use tokio::task::{Id, JoinHandle};
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) scope: Scope,
+    pub(crate) address: Option<String>,
     pub(crate) adapter: Arc<dyn Adapter>,
     pub(crate) store: Arc<Store>,
     pub(crate) drain: Arc<ChangeDrain>,
@@ -212,12 +213,23 @@ impl Engine {
     pub fn new(scope: Scope, adapter: Arc<dyn Adapter>, store: Arc<Store>) -> Self {
         Self {
             scope,
+            address: None,
             adapter,
             store,
             drain: Arc::new(ChangeDrain::new()),
             change_wait: Duration::from_secs(30),
             settle_delay: Duration::from_secs(10),
         }
+    }
+
+    #[must_use]
+    pub fn with_address(mut self, address: String) -> Self {
+        self.address = Some(address);
+        self
+    }
+
+    pub(crate) fn matches_address(&self, change: &crate::store::NewChange) -> bool {
+        change.address.is_none() || self.address == change.address
     }
 
     #[must_use]
@@ -292,7 +304,11 @@ impl Engine {
         match op.verb {
             Verb::List => {
                 let kind = op.kind.ok_or_else(|| self.unsupported(op))?;
-                let resources = self.adapter.list(kind).await.map_err(Error::Vendor)?;
+                let resources = self
+                    .adapter
+                    .list(kind)
+                    .await
+                    .map_err(|error| crate::pipeline::sanitized_error(error, &[], &[], true))?;
                 Ok(
                     json!({"items": resources.iter().map(|r| self.resource_output(r, false)).collect::<Vec<_>>() }),
                 )
@@ -338,29 +354,14 @@ impl Engine {
                 ))
             }
             Verb::ConfigCheck => {
-                let info = self.adapter.info().await.map_err(Error::Vendor)?;
+                let info = self
+                    .adapter
+                    .info()
+                    .await
+                    .map_err(|error| crate::pipeline::sanitized_error(error, &[], &[], true))?;
                 Ok(json!(info))
             }
-            Verb::ChangeList => {
-                self.try_settle().await;
-                let changes = self.store.changes(&ChangeFilter {
-                    scope: Some(self.scope.clone()),
-                    limit: 100,
-                    kind: None,
-                    outcome: None,
-                })?;
-                let ids = changes.iter().map(|c| c.id).collect::<Vec<_>>();
-                let undone = self.store.undone_ids(&self.scope, &ids)?;
-                let items = changes
-                    .into_iter()
-                    .map(|c| {
-                        let undoable =
-                            Self::check_undo_record(&c).is_ok() && !undone.contains(&c.id);
-                        self.change_output(c, undoable)
-                    })
-                    .collect::<Vec<_>>();
-                Ok(json!({"items": items}))
-            }
+            Verb::ChangeList => self.change_list().await,
             Verb::Undo => {
                 let id = parse_id(target(&req.inputs)?)?;
                 Ok(json!(self.undo(id, &req.options, req.origin).await?))
@@ -377,6 +378,30 @@ impl Engine {
                 Ok(self.change_output(change, undoable))
             }
         }
+    }
+
+    async fn change_list(&self) -> Result<Value> {
+        self.try_settle().await;
+        let changes = self.store.changes(&ChangeFilter {
+            scope: Some(self.scope.clone()),
+            limit: 100,
+            kind: None,
+            outcome: None,
+        })?;
+        let ids = changes.iter().map(|c| c.id).collect::<Vec<_>>();
+        let undone = self
+            .store
+            .undone_ids(&self.scope, self.address.as_deref(), &ids)?;
+        let items = changes
+            .into_iter()
+            .map(|c| {
+                let undoable = self.matches_address(&c.new)
+                    && Self::check_undo_record(&c).is_ok()
+                    && !undone.contains(&c.id);
+                self.change_output(c, undoable)
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"items": items}))
     }
 
     pub(crate) fn resource_output(&self, resource: &Resource, show: bool) -> Value {
@@ -503,6 +528,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_and_config_check_withhold_controller_text() {
+        let (mut engine, _dir) = engine(vec![]);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        engine.adapter = fake.clone();
+        for tool in ["networks_list", "config_check"] {
+            fake.fail_next(crate::error::VendorError::new(
+                crate::error::Delivery::NotSent,
+                "invented private text",
+            ));
+            let error = engine
+                .execute(find(tool).unwrap(), request(json!({})))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("controller message withheld"));
+            assert!(!error.to_string().contains("invented private text"));
+            fake.fail_next(crate::error::VendorError::netman(
+                crate::error::Delivery::NotSent,
+                "local diagnosis",
+            ));
+            let error = engine
+                .execute(find(tool).unwrap(), request(json!({})))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("local diagnosis"));
+        }
+    }
+
+    #[tokio::test]
     async fn resolve_accepts_id_or_exact_name() {
         let (engine, _dir) = engine(vec![resource("a", "Alpha")]);
         for target in ["a", "Alpha"] {
@@ -608,6 +661,7 @@ mod tests {
 
     fn new_change(scope: Scope) -> crate::store::NewChange {
         crate::store::NewChange {
+            address: None,
             scope,
             operation: "networks_update".into(),
             action: crate::store::Action::Update,
@@ -680,6 +734,7 @@ mod tests {
             trace_id: "test".into(),
             new,
             finish: Finish {
+                side_effects_unknown: None,
                 outcome: Outcome::Succeeded,
                 after: Some(r),
                 side_effects: vec![

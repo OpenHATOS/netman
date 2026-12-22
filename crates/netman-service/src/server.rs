@@ -161,6 +161,8 @@ pub(crate) struct State {
     blocking: Arc<BlockingWork>,
     pub(crate) unlock_timeout: Duration,
     #[cfg(test)]
+    pub before_gate: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
     pub before_read: Option<Arc<dyn Fn(std::sync::Weak<Store>) + Send + Sync>>,
     #[cfg(test)]
     pub before_admin: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -191,6 +193,8 @@ impl State {
             status: Mutex::new(Ok(Value::Null)),
             blocking: Arc::new(BlockingWork::default()),
             unlock_timeout: UNLOCK_LIMIT,
+            #[cfg(test)]
+            before_gate: None,
             #[cfg(test)]
             before_read: None,
             #[cfg(test)]
@@ -393,7 +397,7 @@ impl State {
             .collect();
         drop(session);
         for controller in controllers {
-            if let Ok(execution) = self.engine(Some(&controller)) {
+            if let Ok(execution) = self.engine(Some(&controller), None) {
                 let engine = execution.engine;
                 let mut settling = self.settling.lock().unwrap();
                 if self.check().is_ok() {
@@ -494,16 +498,31 @@ impl State {
         value?;
         Ok(Value::Null)
     }
-    fn engine(&self, controller: Option<&str>) -> Result<Execution> {
+    fn engine(
+        &self,
+        controller: Option<&str>,
+        expected: Option<(&str, &str)>,
+    ) -> Result<Execution> {
         let mut guard = self.session.lock().unwrap();
         self.check_hold()?;
         let session = guard.as_mut().ok_or_else(locked)?;
         let (name, config) = session.vault.config().controller(controller)?;
+        if let Some((url, site)) = expected
+            && (config.url.as_str() != url || config.site != site)
+        {
+            return Err(Error::Conflict {
+                fields: vec![format!(
+                    "controller {name} now points to a different address; nothing was sent"
+                )],
+            });
+        }
         let gate = session.gates.entry(name.into()).or_default().clone();
         if let Some(engine) = session.engines.get(name) {
             return Ok(Execution {
                 engine: engine.clone(),
                 controller: name.into(),
+                url: config.url.to_string(),
+                site: config.site.clone(),
                 secrets: self.secrets(),
                 gate,
                 #[cfg(test)]
@@ -527,14 +546,17 @@ impl State {
             #[cfg(not(any(test, feature = "testing")))]
             Arc::new(UnifiAdapter::connect(config, key)?)
         };
-        let engine = Arc::new(Engine::new(
-            Scope {
-                controller: name.into(),
-                site: config.site.clone(),
-            },
-            adapter,
-            session.store.clone(),
-        ));
+        let engine = Arc::new(
+            Engine::new(
+                Scope {
+                    controller: name.into(),
+                    site: config.site.clone(),
+                },
+                adapter,
+                session.store.clone(),
+            )
+            .with_address(config.url.origin().ascii_serialization()),
+        );
         {
             let mut engines = self.drain_engines.lock().unwrap();
             self.check()?;
@@ -544,6 +566,8 @@ impl State {
         Ok(Execution {
             engine,
             controller: name.into(),
+            url: config.url.to_string(),
+            site: config.site.clone(),
             secrets: self.secrets(),
             gate,
             #[cfg(test)]
@@ -573,6 +597,8 @@ impl State {
 struct Execution {
     engine: Arc<Engine>,
     controller: String,
+    url: String,
+    site: String,
     secrets: Vec<SecretString>,
     gate: Arc<AsyncMutex<()>>,
     #[cfg(test)]
@@ -717,23 +743,29 @@ async fn dispatch(
             let op = catalog::find(&tool).ok_or_else(|| Error::Usage("unknown tool".into()))?;
             let mut closing = state.closing.subscribe();
             let engine = with_session(state.clone(), move |state| {
-                state.engine(req.controller.as_deref())
+                state.engine(req.controller.as_deref(), None)
             })
             .await?;
             secrets.extend(engine.secrets.iter().cloned());
             if op.class == OpClass::Config {
                 let controller = engine.controller.clone();
                 let gate = engine.gate.clone();
+                let address = (engine.url.clone(), engine.site.clone());
                 drop(engine);
+                #[cfg(test)]
+                if let Some(entered) = &state.before_gate {
+                    entered.notify_one();
+                }
                 let _gate = tokio::select! {
                     biased;
                     _ = closing.wait_for(|v| *v) => return Err(locked()),
                     gate = tokio::time::timeout(std::time::Duration::from_secs(30), gate.lock_owned()) => gate.map_err(|_| Error::LockTimeout { controller: controller.clone() })?,
                 };
                 // Reconnect if configuration was changed while this request waited.
-                let engine =
-                    with_session(state.clone(), move |state| state.engine(Some(&controller)))
-                        .await?;
+                let engine = with_session(state.clone(), move |state| {
+                    state.engine(Some(&controller), Some((&address.0, &address.1)))
+                })
+                .await?;
                 secrets.extend(engine.secrets.iter().cloned());
                 state.check()?;
                 execute(
@@ -771,6 +803,21 @@ pub(crate) async fn write_reply(
     stream.write_all(&bytes).await
 }
 
+async fn resolve_os_user(
+    uid: u32,
+    lookup: impl FnOnce(u32) -> Option<String> + Send + 'static,
+) -> String {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || lookup(uid)),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok)
+    .flatten()
+    .unwrap_or_else(|| uid.to_string())
+}
+
 pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
     let Ok(cred) = stream.peer_cred() else {
         return;
@@ -779,6 +826,10 @@ pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
         let _ = write_reply(&mut stream, reply(Err(error))).await;
         return;
     }
+    let os_user = resolve_os_user(cred.uid(), |uid| {
+        uzers::get_user_by_uid(uid).map(|user| user.name().to_string_lossy().into_owned())
+    })
+    .await;
     let mut reader = BufReader::new(stream);
     while let Some(result) = read_request(&mut reader).await {
         match result {
@@ -793,10 +844,7 @@ pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
             Ok(req) => {
                 let origin = Origin {
                     interface: req.origin.interface,
-                    os_user: uzers::get_user_by_uid(cred.uid()).map_or_else(
-                        || cred.uid().to_string(),
-                        |user| user.name().to_string_lossy().into_owned(),
-                    ),
+                    os_user: os_user.clone(),
                     pid: cred
                         .pid()
                         .and_then(|pid| u32::try_from(pid).ok())
@@ -986,6 +1034,28 @@ fn redact_text(text: &mut String, secrets: &[SecretString]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_user_lookup_falls_back_without_blocking_runtime() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let notify = started.clone();
+        let task = tokio::spawn(resolve_os_user(1234, move |_| {
+            notify.notify_one();
+            let _ = wait.recv();
+            Some("fixture".into())
+        }));
+        started.notified().await;
+        let before = tokio::time::Instant::now();
+        assert_eq!(task.await.unwrap(), "1234");
+        assert!(before.elapsed() < Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert_eq!(resolve_os_user(1234, |_| None).await, "1234");
+        assert_eq!(
+            resolve_os_user(1234, |_| Some("fixture".into())).await,
+            "fixture"
+        );
+    }
 
     #[tokio::test]
     async fn drain_registry_prunes_gone_engines_and_retains_active_changes() {

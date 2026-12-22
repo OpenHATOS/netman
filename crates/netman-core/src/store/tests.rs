@@ -25,6 +25,7 @@ fn resource(id: &str, v: Value) -> Resource {
 }
 fn change() -> NewChange {
     NewChange {
+        address: None,
         scope: Scope {
             controller: "home".into(),
             site: "test-site".into(),
@@ -66,6 +67,7 @@ fn success(
         .finish(
             id,
             &Finish {
+                side_effects_unknown: None,
                 outcome: Outcome::Succeeded,
                 after,
                 side_effects,
@@ -299,6 +301,7 @@ fn failed_and_unknown_leave_expected_alone() {
             .finish(
                 id,
                 &Finish {
+                    side_effects_unknown: None,
                     outcome,
                     after: Some(resource("a", json!({"vlan":30}))),
                     side_effects: vec![],
@@ -369,6 +372,7 @@ fn only_unsettled_changes_can_be_finished_with_non_pending_outcomes() {
     let (_dir, store) = setup();
     let id = store.insert_pending(&change()).unwrap();
     let mut finish = Finish {
+        side_effects_unknown: None,
         outcome: Outcome::Pending,
         after: None,
         side_effects: vec![],
@@ -554,7 +558,12 @@ async fn undo_history_lookup_uses_index_after_reopening_large_database() {
             .unwrap();
         let details = stmt
             .query_map(
-                rusqlite::params![c.scope.controller, c.scope.site, "[1999,2000]"],
+                rusqlite::params![
+                    c.scope.controller,
+                    c.scope.site,
+                    "[1999,2000]",
+                    Option::<String>::None
+                ],
                 |row| row.get::<_, String>(3),
             )
             .unwrap()
@@ -568,7 +577,7 @@ async fn undo_history_lookup_uses_index_after_reopening_large_database() {
         );
     }
     assert_eq!(
-        store.undone_ids(&c.scope, &[1999, 2000]).unwrap(),
+        store.undone_ids(&c.scope, None, &[1999, 2000]).unwrap(),
         std::collections::HashSet::from([2000])
     );
     let engine = crate::engine::Engine::new(
@@ -632,5 +641,54 @@ async fn undo_legacy_create_with_readback_only_warns_about_side_effects() {
             .warnings
             .iter()
             .any(|w| w.contains("Read-back unavailable"))
+    );
+}
+
+#[test]
+fn version_one_history_and_expected_state_survive_address_migration() {
+    let (dir, store) = setup();
+    let original = change();
+    let settings = settings(json!({"vlan":20}));
+    let id = store.record_state_only(&original, &settings).unwrap();
+    let mut record = serde_json::to_value(store.change(id).unwrap().unwrap()).unwrap();
+    record["new"].as_object_mut().unwrap().remove("address");
+    record["finish"]
+        .as_object_mut()
+        .unwrap()
+        .remove("side_effects_unknown");
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "UPDATE changes SET record=?1 WHERE id=?2",
+            rusqlite::params![record.to_string(), id],
+        )
+        .unwrap();
+        conn.execute_batch("ALTER TABLE resources RENAME TO addressed;
+            CREATE TABLE resources (
+                controller TEXT NOT NULL, site TEXT NOT NULL, kind TEXT NOT NULL,
+                vendor_id TEXT NOT NULL, netman_id TEXT NOT NULL, settings TEXT,
+                PRIMARY KEY (controller,site,kind,vendor_id)
+            );
+            INSERT INTO resources SELECT controller,site,kind,vendor_id,netman_id,settings FROM addressed;
+            DROP TABLE addressed;
+            PRAGMA user_version=1;").unwrap();
+    }
+    drop(store);
+    let store = Store::open(&dir.path().join("db"), &DbKey::from_bytes([1; 32])).unwrap();
+    let row = store.change(id).unwrap().unwrap();
+    assert!(row.new.address.is_none());
+    assert!(row.finish.side_effects_unknown.is_none());
+    assert_eq!(
+        store
+            .expected_at(
+                &original.scope,
+                Some("https://new.invalid"),
+                original.kind,
+                original.vendor_id.as_deref().unwrap()
+            )
+            .unwrap()
+            .unwrap()
+            .settings,
+        Some(settings)
     );
 }

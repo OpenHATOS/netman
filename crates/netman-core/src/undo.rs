@@ -34,6 +34,7 @@ pub(crate) fn no_change(warnings: Vec<String>, resource_id: Option<String>) -> C
         resource_id,
         changes: vec![],
         side_effects: vec![],
+        side_effects_unknown: false,
         warnings,
         undoable: false,
     }
@@ -74,6 +75,7 @@ impl Engine {
     /// or if the change pipeline cannot complete the reversal.
     pub async fn undo(&self, id: i64, o: &ChangeOptions, origin: Origin) -> Result<ChangeResult> {
         let c = self.undo_record(id)?;
+        self.check_undo_address(&c)?;
         let i = undo_intent(&c);
         self.change(i, o, origin).await
     }
@@ -85,9 +87,26 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("change {} not found", format_id(id))))
     }
 
+    fn check_undo_address(&self, c: &Change) -> Result<()> {
+        if !self.matches_address(&c.new) {
+            return Err(Error::Conflict {
+                fields: vec![format!(
+                    "change recorded at {}; current controller address is {}",
+                    c.new.address.as_deref().unwrap_or_default(),
+                    self.address.as_deref().unwrap_or_default()
+                )],
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_undo(&self, c: &Change) -> Result<()> {
+        self.check_undo_address(c)?;
         Self::check_undo_record(c)?;
-        if let Some(id) = self.store.undone_by(&self.scope, c.id)? {
+        if let Some(id) = self
+            .store
+            .undone_by(&self.scope, self.address.as_deref(), c.id)?
+        {
             return Err(Error::Usage(format!(
                 "change {} already undone by {}",
                 format_id(c.id),
@@ -277,7 +296,7 @@ impl Engine {
             .ok_or_else(|| Error::Usage("change has no recorded resource ID".into()))?;
         let current = self
             .store
-            .expected(&self.scope, c.new.kind, id)?
+            .expected_at(&self.scope, self.address.as_deref(), c.new.kind, id)?
             .and_then(|e| e.settings);
         let empty = Settings::new();
         let old = c.expected_before.as_ref().unwrap_or(&empty);
@@ -333,6 +352,7 @@ impl Engine {
         }
         let mut new: NewChange = c.new.clone();
         new.operation = "undo".into();
+        new.address.clone_from(&self.address);
         new.origin = origin;
         new.undoes = Some(c.id);
         new.forced = o.force;

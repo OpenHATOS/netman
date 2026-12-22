@@ -144,6 +144,7 @@ async fn matching_request_is_no_change() {
 }
 fn seed(e: &Engine) -> NewChange {
     NewChange {
+        address: None,
         scope: e.scope.clone(),
         operation: "networks_update".into(),
         action: Action::Update,
@@ -405,6 +406,10 @@ async fn confirmed_write_with_failed_readback_is_succeeded() {
     assert!(r.warnings.iter().any(|w| w.contains("side effects")));
     assert_eq!(serde_json::to_value(&r).unwrap()["resource_id"], "a");
     assert!(row(&e).finish.after.is_none());
+    assert_eq!(
+        serde_json::to_value(row(&e)).unwrap()["finish"]["side_effects_unknown"],
+        true
+    );
     assert_eq!(row(&e).finish.outcome, Outcome::Succeeded);
     assert_eq!(row(&e).expected_after.unwrap()["vlan"], 30);
     assert_eq!(writes(&f), 1);
@@ -1309,6 +1314,7 @@ async fn failed_or_unknown_changes_cannot_be_undone() {
             .finish(
                 id,
                 &crate::store::Finish {
+                    side_effects_unknown: None,
                     outcome,
                     after: None,
                     side_effects: vec![],
@@ -1865,4 +1871,86 @@ fn netman_error_context_is_scrubbed_and_controller_text_is_withheld() {
     let error = VendorError::new(Delivery::Rejected, format!("arbitrary {hidden}"));
     let result = crate::pipeline::sanitized_error(error, &[], &[], true);
     assert_eq!(result.to_string(), "controller message withheld");
+}
+
+#[tokio::test]
+async fn cancelled_sending_worker_reports_unknown() {
+    let (e, f, _dir) = setup();
+    let (entered, _release) = f.pause_next_write();
+    let worker = e.clone();
+    let task = tokio::spawn(async move { change(&worker, json!({"vlan":30})).await });
+    entered.notified().await;
+    e.drain.stop_accepting();
+    e.drain.abort_tasks();
+    assert!(
+        matches!(task.await.unwrap(), Err(Error::OutcomeUnknown { change_id, .. }) if change_id == "chg_0001")
+    );
+}
+
+#[tokio::test]
+async fn undo_delete_refuses_different_controller_address() {
+    let (e, f, _dir) = setup();
+    let e = e.with_address("https://first.invalid".into());
+    let mut deletion = intent(json!({}));
+    deletion.action = Action::Delete;
+    e.change(deletion, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    let replacement = e.clone().with_address("https://second.invalid".into());
+    let before = f.calls.lock().unwrap().len();
+    let error = undo(&replacement, 1, ChangeOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 4);
+    assert!(error.to_string().contains("https://first.invalid"));
+    assert!(error.to_string().contains("https://second.invalid"));
+    assert_eq!(f.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn other_address_pending_and_expected_state_are_isolated() {
+    let (e, f, _dir) = setup();
+    let first = e.with_address("https://first.invalid".into());
+    change(&first, json!({"vlan":30})).await.unwrap();
+    let mut pending = seed(&first);
+    pending.address = first.address.clone();
+    let id = first.store.insert_pending(&pending).unwrap();
+    let replacement = first.clone().with_address("https://second.invalid".into());
+    let count = f.calls.lock().unwrap().len();
+    assert_eq!(
+        replacement.settle().await.unwrap().settled,
+        [] as [String; 0]
+    );
+    assert_eq!(count, f.calls.lock().unwrap().len());
+    assert_eq!(
+        first.store.change(id).unwrap().unwrap().finish.outcome,
+        Outcome::Pending
+    );
+    assert!(
+        replacement
+            .store
+            .expected_at(
+                &replacement.scope,
+                replacement.address.as_deref(),
+                Kind::Networks,
+                "a"
+            )
+            .unwrap()
+            .is_none()
+    );
+    change(&replacement, json!({"vlan":40})).await.unwrap();
+    assert_eq!(
+        first.store.change(id).unwrap().unwrap().finish.outcome,
+        Outcome::Pending
+    );
+    assert_eq!(
+        first
+            .store
+            .expected_at(&first.scope, first.address.as_deref(), Kind::Networks, "a")
+            .unwrap()
+            .unwrap()
+            .settings
+            .unwrap()["vlan"],
+        30
+    );
 }

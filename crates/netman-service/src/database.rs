@@ -42,7 +42,10 @@ pub fn open(vault: &mut Vault, path: &Path) -> Result<Store> {
             Ok(store)
         }
     }?;
+    vault.stage_interrupted_removal()?;
+    finish_pending(vault, &store)?;
     vault.mark_database_created()?;
+    finish_pending(vault, &store)?;
     Ok(store)
 }
 

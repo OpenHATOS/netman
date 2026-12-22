@@ -29,6 +29,7 @@ pub struct ChangeResult {
     pub resource_id: Option<String>,
     pub changes: Vec<FieldChange>,
     pub side_effects: Vec<FieldChange>,
+    pub side_effects_unknown: bool,
     pub warnings: Vec<String>,
     pub undoable: bool,
 }
@@ -384,11 +385,13 @@ impl Engine {
             .unsettled(&self.scope.controller)?
             .into_iter()
             .rev()
-            .filter(|c| c.new.scope == self.scope)
+            .filter(|c| c.new.scope == self.scope && self.matches_address(&c.new))
         {
             let old_enough =
                 is_old_enough(&c.created_at, jiff::Timestamp::now(), self.settle_delay);
-            let related = self.store.related_changes(&c.new)?;
+            let mut matching = c.new.clone();
+            matching.address.clone_from(&self.address);
+            let related = self.store.related_changes(&matching)?;
             if related.iter().any(|later| {
                 later.id > c.id
                     && later.finish.outcome == Outcome::Succeeded
@@ -402,6 +405,7 @@ impl Engine {
                     self.store.finish(
                         c.id,
                         &Finish {
+                            side_effects_unknown: None,
                             outcome: Outcome::Unknown,
                             after: None,
                             side_effects: vec![],
@@ -440,6 +444,7 @@ impl Engine {
                     self.store.finish(
                         c.id,
                         &Finish {
+                            side_effects_unknown: None,
                             outcome,
                             after: None,
                             side_effects: vec![],
@@ -452,6 +457,7 @@ impl Engine {
             self.store.finish_settled(
                 c.id,
                 &Finish {
+                    side_effects_unknown: Some(outcome == Outcome::Succeeded),
                     outcome,
                     after,
                     side_effects: vec![],
@@ -548,12 +554,17 @@ impl Engine {
         let engine = self.clone();
         let options = o.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sent_id = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let worker_id = sent_id.clone();
         self.drain.spawn(async move {
-            let result = engine.run_change(i, &options, origin).await;
+            let result = engine.run_change(i, &options, origin, &worker_id).await;
             let _ = sender.send(result);
         })?;
         receiver.await.map_err(|_| {
-            if self.is_accepting() {
+            let id = sent_id.load(std::sync::atomic::Ordering::Relaxed);
+            if id != 0 {
+                unknown(id, vec![])
+            } else if self.is_accepting() {
                 Error::Storage("change worker failed".into())
             } else {
                 Error::Locked("engine is locking".into())
@@ -568,6 +579,7 @@ impl Engine {
         mut i: Intent,
         o: &ChangeOptions,
         origin: Origin,
+        sent_id: &std::sync::atomic::AtomicI64,
     ) -> Result<ChangeResult> {
         if !self.is_accepting() {
             return Err(Error::Locked("engine is locking".into()));
@@ -593,6 +605,9 @@ impl Engine {
         let undo = i.undoes.map(|id| self.undo_record(id)).transpose()?;
         if let Some(c) = &undo {
             self.check_undo(c)?;
+            if c.finish.side_effects_unknown == Some(true) {
+                warnings.push("Side effects of this change were never checked; undo restores only the requested settings".into());
+            }
             i = crate::undo::undo_intent(c);
             if !c.state_only && i.action == Action::Create {
                 i.patch = self.undo_create_patch(c, &mut warnings).await?;
@@ -605,7 +620,11 @@ impl Engine {
                 .store
                 .unsettled(&self.scope.controller)?
                 .into_iter()
-                .filter(|old| old.new.scope == self.scope && old.new.kind == i.kind)
+                .filter(|old| {
+                    old.new.scope == self.scope
+                        && self.matches_address(&old.new)
+                        && old.new.kind == i.kind
+                })
             {
                 let name = i
                     .target
@@ -778,6 +797,7 @@ impl Engine {
                 .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets)),
             changes,
             side_effects: vec![],
+            side_effects_unknown: false,
             warnings,
             undoable: false,
         };
@@ -789,6 +809,7 @@ impl Engine {
             .or_else(|| before.as_ref().map(|r| r.name.clone()))
             .unwrap_or_default();
         let mut c = NewChange {
+            address: self.address.clone(),
             scope: self.scope.clone(),
             operation: i.operation,
             action: i.action,
@@ -823,7 +844,9 @@ impl Engine {
             && !matches!(guard, GuardFinding::Protected(_))
         {
             if let Some(id) = &c.vendor_id
-                && let Some(expected) = self.store.expected(&self.scope, c.kind, id)?
+                && let Some(expected) =
+                    self.store
+                        .expected_at(&self.scope, self.address.as_deref(), c.kind, id)?
                 && expected
                     .settings
                     .as_ref()
@@ -897,6 +920,7 @@ impl Engine {
             vec![]
         };
         let id = self.store.insert_pending(&c)?;
+        sent_id.store(id, std::sync::atomic::Ordering::Relaxed);
         let sent = match c.action {
             Action::Create => self.adapter.create(c.kind, &c.requested).await.map(Some),
             Action::Update => self
@@ -910,6 +934,7 @@ impl Engine {
                 .await
                 .map(|()| None),
         };
+        let mut side_effects_unknown = false;
         let (outcome, after, error) = match sent {
             Ok(vendor_id) => {
                 if let Some(vendor_id) = vendor_id {
@@ -943,6 +968,7 @@ impl Engine {
                         (Outcome::Succeeded, after, None)
                     }
                 } else {
+                    side_effects_unknown = true;
                     result
                         .warnings
                         .push("Read-back failed; side effects are unknown".into());
@@ -956,6 +982,7 @@ impl Engine {
                         .finish(
                             id,
                             &Finish {
+                                side_effects_unknown: None,
                                 outcome: Outcome::Failed,
                                 after: None,
                                 side_effects: vec![],
@@ -1006,6 +1033,7 @@ impl Engine {
             .finish(
                 id,
                 &Finish {
+                    side_effects_unknown: Some(side_effects_unknown),
                     outcome,
                     after: after.clone(),
                     side_effects: side_effects.clone(),
@@ -1025,6 +1053,7 @@ impl Engine {
         result.resource = after
             .as_ref()
             .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets));
+        result.side_effects_unknown = side_effects_unknown;
         result.side_effects = visible_changes(&side_effects, schema, &secrets);
         result.undoable = true;
         Ok(result)
