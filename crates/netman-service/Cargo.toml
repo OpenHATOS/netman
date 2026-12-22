@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+testing = []
+
 [dependencies]
 netman-core = { path = "../netman-core" }
 age = { version = "0.13", default-features = false, features = ["legacy", "plugin"] }

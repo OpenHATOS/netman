@@ -132,6 +132,78 @@ fn table(items: &[Value], group: &str) -> String {
         .join("\n")
 }
 
+fn field_change(change: &Value) -> String {
+    let path = change["path"].as_str().unwrap_or_default();
+    let secret = netman_core::model::matches(netman_core::redact::SECRET_KEYS, path);
+    let display = |key: &str| {
+        if secret {
+            netman_core::redact::REDACTED.to_owned()
+        } else if change[key].is_null() {
+            "(absent)".into()
+        } else {
+            cell(&change[key])
+        }
+    };
+    format!(
+        "{}: {} → {}",
+        clean(path),
+        display("before"),
+        display("after")
+    )
+}
+
+fn change_text(value: &Value) -> io::Result<String> {
+    let status = value["status"].as_str().unwrap_or_default();
+    let changes = value["changes"].as_array().map_or(&[][..], Vec::as_slice);
+    let name = value["resource"]["name"].as_str().or_else(|| {
+        changes
+            .iter()
+            .find(|change| change["path"] == "name")
+            .and_then(|change| {
+                change["after"]
+                    .as_str()
+                    .or_else(|| change["before"].as_str())
+            })
+    });
+    let group = value["group"].as_str().unwrap_or_default();
+    let target = name.map_or_else(
+        || clean(group),
+        |name| format!("{}/{}", clean(group), clean(name)),
+    );
+    let label = match status {
+        "changed" => "changed",
+        "dry_run" => "dry run",
+        "state_updated" => "state updated",
+        _ => "no change",
+    };
+    let mut lines = Vec::new();
+    if changes.is_empty() {
+        lines.push(format!("{label}  {target}").trim_end().to_owned());
+    } else {
+        for change in changes {
+            lines.push(format!("{label}  {target}  {}", field_change(change)));
+        }
+    }
+    if let Some(message) = value["message"].as_str() {
+        lines.push(clean(message));
+    }
+    if let Some(id) = value["change_id"].as_str() {
+        lines.push(format!("logged   {}", clean(id)));
+    }
+    let mut stderr = io::stderr().lock();
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            writeln!(stderr, "warning: {}", cell(warning))?;
+        }
+    }
+    if let Some(effects) = value["side_effects"].as_array() {
+        for effect in effects {
+            writeln!(stderr, "side effect: {}", field_change(effect))?;
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
 pub fn result(
     value: &Value,
     json_output: bool,
@@ -140,6 +212,8 @@ pub fn result(
 ) -> io::Result<()> {
     let text = if json_output {
         value.to_string()
+    } else if value.get("change_id").is_some() && value.get("status").is_some() {
+        change_text(value)?
     } else if config {
         value.as_str().unwrap_or_default().trim_end().to_owned()
     } else if let Some(group) = list_group
@@ -173,7 +247,14 @@ pub fn error(failure: &Failure, json_output: bool) {
             .to_string()
     } else {
         let mut message = clean(&failure.message);
-        if !failure.details.is_null() {
+        if failure.details.get("advice").is_some() {
+            if let Some(warnings) = failure.details["warnings"].as_array() {
+                for warning in warnings {
+                    message.push_str("\nwarning: ");
+                    message.push_str(&cell(warning));
+                }
+            }
+        } else if !failure.details.is_null() {
             message.push('\n');
             message.push_str(&cell(&failure.details));
         }

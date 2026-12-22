@@ -95,6 +95,21 @@ pub async fn run(
     run_inner(listener, State::new(o, source), DRAIN_LIMIT).await
 }
 
+/// Run the real socket service with a test adapter.
+/// # Errors
+/// Returns the same service errors as [run].
+#[cfg(feature = "testing")]
+pub async fn run_with_adapter(
+    listener: UnixListener,
+    source: Arc<dyn KeySource>,
+    options: ServiceOptions,
+    adapter: Arc<dyn netman_core::adapter::Adapter>,
+) -> Result<()> {
+    let mut state = State::new(options, source);
+    state.adapter = Some(adapter);
+    run_inner(listener, state, DRAIN_LIMIT).await
+}
+
 fn instance_lock(db: &Path) -> Result<fs::File> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|_| Error::Storage("cannot disable process dumps".into()))?;

@@ -1,3 +1,5 @@
+#[path = "support/mcp.rs"]
+mod mcp_session;
 use age::x25519::Identity;
 use netman_core::{
     error::{Error, Result},
@@ -736,7 +738,7 @@ async fn settings_arguments_are_parsed_and_sent() {
     let listener = listener(&f.socket()).unwrap();
     let worker = tokio::spawn(async move {
         for expected in [
-            serde_json::json!({"number":3,"text":"plain","equals":"a=b","nested":{"x":true}}),
+            serde_json::json!({"number":3,"text":"plain","equals":"a=b","nested":"{\"x\":true}","bool":true,"quoted":"30","literal":"false"}),
             serde_json::json!({"file":false}),
             serde_json::json!({"stdin":[1,2]}),
         ] {
@@ -770,6 +772,12 @@ async fn settings_arguments_are_parsed_and_sent() {
             "equals=a=b",
             "--set",
             "nested={\"x\":true}",
+            "--set",
+            "bool=true",
+            "--set",
+            "quoted=\"30\"",
+            "--set-string",
+            "literal=false",
         ])
         .await;
     assert!(o.status.success());
@@ -1042,4 +1050,527 @@ async fn interactive_json_edit_only_retries_rejected_config() {
         assert_eq!(error["error"]["code"], code);
     }
     worker.await.unwrap();
+}
+
+fn write_fixture() -> (
+    Fixture,
+    Arc<netman_core::testing::FakeAdapter>,
+    JoinHandle<Result<()>>,
+) {
+    use netman_core::{
+        model::{Kind, Resource},
+        testing::FakeAdapter,
+    };
+    let f = Fixture::new();
+    let adapter = Arc::new(FakeAdapter::new(vec![Resource {
+        kind: Kind::Networks,
+        id: "guest".into(),
+        name: "Guest".into(),
+        settings: serde_json::json!({"name":"Guest","vlan":20,"upnp":true})
+            .as_object()
+            .unwrap()
+            .clone(),
+        official: None,
+    }]));
+    let listener = listener(&f.socket()).unwrap();
+    let task = tokio::spawn(netman_service::lifecycle::run_with_adapter(
+        listener,
+        f.source.clone(),
+        f.options.clone(),
+        adapter.clone(),
+    ));
+    (f, adapter, task)
+}
+
+#[tokio::test]
+async fn update_prints_change_and_id() {
+    let (f, _, _task) = write_fixture();
+    let o = f
+        .cli(&["networks", "update", "Guest", "--set", "vlan=30"])
+        .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "changed  networks/Guest  vlan: 20 → 30\nlogged   chg_0001\n"
+    );
+}
+
+#[tokio::test]
+async fn refused_change_exits_6_and_explains_force() {
+    let (f, adapter, _task) = write_fixture();
+    adapter.set_guard(netman_core::adapter::GuardFinding::Risky(vec![
+        "Guest carries the controller connection".into(),
+    ]));
+    let o = f
+        .cli(&["networks", "update", "Guest", "--set", "vlan=30"])
+        .await;
+    assert_eq!(o.status.code(), Some(6));
+    assert!(stderr(&o).contains("Guest carries the controller connection"));
+    assert!(stderr(&o).contains("--force"));
+    assert!(stderr(&o).contains("risks disrupting the network or losing access"));
+    let dry = f
+        .cli(&[
+            "networks",
+            "update",
+            "Guest",
+            "--set",
+            "vlan=30",
+            "--dry-run",
+        ])
+        .await;
+    assert!(dry.status.success());
+    assert!(stdout(&dry).contains("nothing was sent"));
+    assert!(!adapter.calls.lock().unwrap().iter().any(|s| s == "update"));
+    let forced = f
+        .cli(&["networks", "update", "Guest", "--set", "vlan=30", "--force"])
+        .await;
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert!(stderr(&forced).contains("Guest carries the controller connection"));
+    let o = f.cli(&["--json", "changes", "show", "chg_0001"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["new"]["forced"], true);
+}
+
+#[tokio::test]
+async fn side_effects_are_shown_on_stderr() {
+    let (f, adapter, _task) = write_fixture();
+    adapter.drop_on_update(&["upnp"]);
+    let o = f
+        .cli(&["networks", "update", "Guest", "--set", "vlan=30"])
+        .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("upnp"));
+    assert!(!stdout(&o).contains("upnp"));
+
+    let (f, adapter, _task) = write_fixture();
+    adapter.drop_on_update(&["upnp"]);
+    adapter.set_guard(netman_core::adapter::GuardFinding::Risky(vec![
+        "test warning".into(),
+    ]));
+    let o = f
+        .cli(&[
+            "--json", "networks", "update", "Guest", "--vlan", "30", "--force",
+        ])
+        .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(o.stderr, [] as [u8; 0]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["side_effects"][0]["path"], "upnp");
+    assert_eq!(v["warnings"][0], "test warning");
+}
+
+#[tokio::test]
+async fn unknown_outcome_exits_5_with_change_id() {
+    let (f, adapter, _task) = write_fixture();
+    let (entered, release) = adapter.pause_next_write();
+    let failure = async {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        adapter.fail_next(netman_core::error::VendorError {
+            message: "lost reply".into(),
+            delivery: netman_core::error::Delivery::Unknown,
+        });
+        release.notify_one();
+    };
+    let (o, ()) = tokio::join!(
+        f.cli(&["networks", "update", "Guest", "--set", "vlan=30"]),
+        failure
+    );
+    assert_eq!(o.status.code(), Some(5));
+    assert!(stderr(&o).contains("chg_0001"));
+    assert!(stderr(&o).contains("Do not repeat"));
+    assert!(stderr(&o).contains("netman changes show chg_0001"));
+}
+
+#[tokio::test]
+async fn set_refuses_secret_keys() {
+    use netman_core::{adapter::Adapter, model::Kind};
+    use std::{io::Write, process::Stdio};
+    let (f, adapter, _task) = write_fixture();
+    let old = ["previous", "value"].join("-");
+    let current = adapter.get(Kind::Networks, "guest").await.unwrap().unwrap();
+    adapter
+        .update(
+            &current,
+            serde_json::json!({"x_pass":old}).as_object().unwrap(),
+        )
+        .await
+        .unwrap();
+    let invented = ["fictional", "value"].join("-");
+    let pair = format!("x_pass={invented}");
+    for flag in ["--set", "--set-string"] {
+        let o = f.cli(&["networks", "update", "Guest", flag, &pair]).await;
+        assert_eq!(o.status.code(), Some(2));
+        assert!(stderr(&o).contains("--json-settings -"));
+        assert!(!stderr(&o).contains(&invented));
+        assert!(!stdout(&o).contains(&invented));
+    }
+    let mut cmd = f.cmd();
+    cmd.args(["networks", "update", "Guest", "--json-settings", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let o = tokio::task::spawn_blocking(move || {
+        let mut child = cmd.spawn().unwrap();
+        let data = serde_json::json!({"x_pass":invented}).to_string();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert!(!stdout(&o).contains(&invented));
+        assert!(!stderr(&o).contains(&invented));
+        assert!(!stdout(&o).contains(&old));
+        assert!(!stderr(&o).contains(&old));
+        o
+    })
+    .await
+    .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("x_pass: [redacted] → [redacted]"));
+}
+
+#[tokio::test]
+async fn undo_works_end_to_end() {
+    let (f, _, _task) = write_fixture();
+    assert!(
+        f.cli(&["networks", "update", "Guest", "--set", "vlan=30"])
+            .await
+            .status
+            .success()
+    );
+    let dry = f.cli(&["undo", "chg_0001", "--dry-run"]).await;
+    assert!(dry.status.success());
+    assert!(stdout(&dry).contains("nothing was sent"));
+    assert!(f.cli(&["undo", "chg_0001"]).await.status.success());
+    let o = f.cli(&["--json", "changes", "list"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    let o = f.cli(&["--json", "networks", "show", "Guest"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["settings"]["vlan"], 20);
+}
+
+#[tokio::test]
+async fn changes_show_has_who_and_values() {
+    let (f, _, _task) = write_fixture();
+    let mut cmd = tokio::process::Command::from(f.cmd());
+    cmd.env("NETMAN_ACTOR", "test actor")
+        .args([
+            "networks",
+            "update",
+            "Guest",
+            "--set",
+            "vlan=30",
+            "--reason",
+            "test reason",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let pid = child.id().unwrap();
+    assert!(child.wait_with_output().await.unwrap().status.success());
+    let o = f.cli(&["--json", "changes", "show", "chg_0001"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["new"]["origin"]["interface"], "cli");
+    assert_eq!(v["new"]["origin"]["pid"], pid);
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    assert!(user.status.success());
+    assert_eq!(v["new"]["origin"]["os_user"], stdout(&user).trim());
+    assert_eq!(v["new"]["origin"]["actor"], "test actor");
+    assert_eq!(v["new"]["origin"]["reason"], "test reason");
+    assert_eq!(v["new"]["before"]["settings"]["vlan"], 20);
+    assert_eq!(v["finish"]["after"]["settings"]["vlan"], 30);
+}
+
+async fn start_write_mcp(f: &Fixture) -> mcp_session::Session {
+    let mut cmd = tokio::process::Command::from(f.cmd());
+    cmd.env("NETMAN_ACTOR", "mcp actor");
+    mcp_session::Session::start(cmd, "write-client").await
+}
+
+#[tokio::test]
+async fn mcp_update_records_the_client_name() {
+    use serde_json::json;
+    let (f, _, _task) = write_fixture();
+    let mut mcp = start_write_mcp(&f).await;
+    let r = mcp
+        .call(
+            "networks_update",
+            json!({"target":"Guest","vlan":30,"reason":"mcp reason"}),
+        )
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let r = mcp.call("changes_show", json!({"target":"chg_0001"})).await;
+    let origin = &r["structuredContent"]["new"]["origin"];
+    assert_eq!(origin["interface"], "mcp");
+    assert_eq!(origin["client"], "write-client");
+    assert_eq!(origin["actor"], "mcp actor");
+    assert_eq!(origin["reason"], "mcp reason");
+    assert_eq!(origin["pid"], mcp.child.id().unwrap());
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    assert!(user.status.success());
+    assert_eq!(origin["os_user"], stdout(&user).trim());
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn mcp_result_has_change_id_diff_and_undoable() {
+    use serde_json::json;
+    let (f, adapter, _task) = write_fixture();
+    let mut mcp = start_write_mcp(&f).await;
+    adapter.set_guard(netman_core::adapter::GuardFinding::Risky(vec![
+        "controller connection at risk".into(),
+    ]));
+    let r = mcp
+        .call(
+            "networks_update",
+            json!({"target":"Guest","vlan":30,"dry_run":true}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["status"], "dry_run");
+    assert!(
+        r["structuredContent"]
+            .to_string()
+            .contains("nothing was sent")
+    );
+    assert!(!adapter.calls.lock().unwrap().iter().any(|s| s == "update"));
+    let r = mcp
+        .call("networks_update", json!({"target":"Guest","vlan":30}))
+        .await;
+    assert_eq!(r["isError"], true);
+    assert!(r["structuredContent"].to_string().contains("--force"));
+    let r = mcp
+        .call(
+            "networks_update",
+            json!({"target":"Guest","vlan":30,"force":true}),
+        )
+        .await;
+    let data = &r["structuredContent"];
+    assert_eq!(data["change_id"], "chg_0001");
+    assert_eq!(
+        data["changes"],
+        json!([{"path":"vlan","before":20,"after":30}])
+    );
+    assert_eq!(data["undoable"], true);
+    assert!(
+        data["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "controller connection at risk")
+    );
+    let r = mcp
+        .call(
+            "undo",
+            json!({"target":"chg_0001","force":true,"dry_run":true}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["status"], "dry_run");
+    assert!(
+        r["structuredContent"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sent")
+    );
+    {
+        use netman_core::{adapter::Adapter, model::Kind};
+        let current = adapter.get(Kind::Networks, "guest").await.unwrap().unwrap();
+        adapter
+            .update(&current, json!({"vlan":40}).as_object().unwrap())
+            .await
+            .unwrap();
+    }
+    let r = mcp
+        .call("undo", json!({"target":"chg_0001","force":true}))
+        .await;
+    assert_eq!(r["structuredContent"]["error"]["code"], "conflict");
+    let r = mcp
+        .call(
+            "undo",
+            json!({"target":"chg_0001","force":true,"overwrite":true}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["change_id"], "chg_0002");
+    let r = mcp.call("changes_list", json!({})).await;
+    assert_eq!(r["structuredContent"]["items"].as_array().unwrap().len(), 2);
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn protected_network_explains_force_does_not_help() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let (f, mock, _task) = mock_fixture().await;
+    mock.reset().await;
+    Mock::given(method("GET")).and(path("/proxy/network/api/s/default/rest/networkconf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"meta":{"rc":"ok"},"data":[{"_id":"one","name":"Guest","purpose":"corporate","attr_no_edit":true}]})))
+        .mount(&mock).await;
+    let o = f
+        .cli(&[
+            "networks", "update", "Guest", "--name", "Renamed", "--force",
+        ])
+        .await;
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("protected"));
+    assert!(stderr(&o).contains("force does not help"));
+}
+
+#[tokio::test]
+async fn undo_overwrite_is_independent_of_force() {
+    use netman_core::{adapter::Adapter, model::Kind};
+    let (f, adapter, _task) = write_fixture();
+    assert!(
+        f.cli(&["networks", "update", "Guest", "--vlan", "30"])
+            .await
+            .status
+            .success()
+    );
+    let current = adapter.get(Kind::Networks, "guest").await.unwrap().unwrap();
+    adapter
+        .update(
+            &current,
+            serde_json::json!({"vlan":40}).as_object().unwrap(),
+        )
+        .await
+        .unwrap();
+    let o = f.cli(&["undo", "chg_0001", "--force"]).await;
+    assert_eq!(o.status.code(), Some(4));
+    let o = f.cli(&["undo", "chg_0001", "--overwrite"]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        adapter
+            .get(Kind::Networks, "guest")
+            .await
+            .unwrap()
+            .unwrap()
+            .settings["vlan"],
+        20
+    );
+}
+
+#[tokio::test]
+async fn mcp_secret_values_are_not_returned() {
+    use serde_json::json;
+    let (f, _, task) = write_fixture();
+    let mut mcp = start_write_mcp(&f).await;
+    let invented = ["fictional", "value"].join("-");
+    let r = mcp
+        .call(
+            "networks_update",
+            json!({"target":"Guest","settings":{"x_pass":invented}}),
+        )
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(!r.to_string().contains(&invented));
+    assert_eq!(r["structuredContent"]["changes"][0]["after"], "[redacted]");
+    let r = mcp.call("changes_show", json!({"target":"chg_0001"})).await;
+    assert!(!r.to_string().contains(&invented));
+    assert_eq!(
+        r["structuredContent"]["finish"]["after"]["settings"]["x_pass"],
+        "[redacted]"
+    );
+    let replacement = ["replacement", "value"].join("-");
+    let r = mcp
+        .call(
+            "networks_update",
+            json!({"target":"Guest","settings":{"x_pass":replacement}}),
+        )
+        .await;
+    assert_eq!(r["isError"], false);
+    assert!(!r.to_string().contains(&invented));
+    assert!(!r.to_string().contains(&replacement));
+    assert_eq!(
+        r["structuredContent"]["changes"],
+        json!([{"path":"x_pass","before":"[redacted]","after":"[redacted]"}])
+    );
+    mcp.close().await;
+    assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
+    task.await.unwrap().unwrap();
+
+    // The fixture uses only software keys and a temporary encrypted database.
+    let vault = Vault::unlock(&f.options.paths, f.source.as_ref()).unwrap();
+    let store = netman_core::store::Store::open(
+        &f.options.db,
+        &netman_core::store::DbKey::from_bytes(*vault.db_key()),
+    )
+    .unwrap();
+    let change = store.change(2).unwrap().unwrap();
+    assert!(
+        change.finish.after.unwrap().settings["x_pass"]
+            .as_str()
+            .is_some_and(|value| value == replacement)
+    );
+    assert!(!vault.secret_names().iter().any(|name| name == "x_pass"));
+    drop(store);
+    let bytes = std::fs::read(&f.options.db).unwrap();
+    assert!(
+        !bytes
+            .windows(replacement.len())
+            .any(|window| window == replacement.as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn mcp_unknown_outcome_includes_advice() {
+    use serde_json::json;
+    let (f, adapter, _task) = write_fixture();
+    let mut mcp = start_write_mcp(&f).await;
+    let (entered, release) = adapter.pause_next_write();
+    let failure = async {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        adapter.fail_next(netman_core::error::VendorError {
+            message: "lost reply".into(),
+            delivery: netman_core::error::Delivery::Unknown,
+        });
+        release.notify_one();
+    };
+    let (r, ()) = tokio::join!(
+        mcp.call("networks_update", json!({"target":"Guest","vlan":30})),
+        failure
+    );
+    let error = &r["structuredContent"]["error"];
+    assert_eq!(error["code"], "outcome_unknown");
+    assert_eq!(error["details"]["change_id"], "chg_0001");
+    let advice = error["details"]["advice"].as_str().unwrap();
+    assert!(advice.contains("Do not repeat"));
+    assert!(advice.contains("netman changes show chg_0001"));
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn write_output_cleans_network_names() {
+    use netman_core::{adapter::Adapter, model::Kind};
+    let (f, adapter, _task) = write_fixture();
+    let current = adapter.get(Kind::Networks, "guest").await.unwrap().unwrap();
+    adapter
+        .update(
+            &current,
+            serde_json::json!({"name":"\u{202e}Guest\x1b[31m\n"})
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let o = f
+        .cli(&["networks", "update", "guest", "--vlan", "30"])
+        .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "changed  networks/Guest  vlan: 20 → 30\nlogged   chg_0001\n"
+    );
 }

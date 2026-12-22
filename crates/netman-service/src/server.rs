@@ -37,12 +37,43 @@ pub(crate) fn locked() -> Error {
 pub(crate) fn reply(result: Result<Value>) -> WireResponse {
     match result {
         Ok(value) => WireResponse::Ok(value),
-        Err(error) => WireResponse::Err {
-            code: error.code().into(),
-            exit_code: error.exit_code(),
-            message: error.to_string(),
-            details: error.details(),
-        },
+        Err(error) => {
+            let mut details = error.details();
+            let mut message = error.to_string();
+            match &error {
+                Error::Refused { reasons } => {
+                    message = format!(
+                        "Refused: {}. Repeating with --force bypasses this safety check and risks disrupting the network or losing access to the controller.",
+                        reasons.join("; ")
+                    );
+                    details["advice"] = json!(
+                        "--force bypasses this safety check and risks disrupting the network or losing access to the controller."
+                    );
+                }
+                Error::OutcomeUnknown { change_id, .. } | Error::ResultNotStored { change_id } => {
+                    let advice = format!(
+                        "Do not repeat the change. Run netman changes show {change_id} to check its outcome."
+                    );
+                    message.push(' ');
+                    message.push_str(&advice);
+                    details["advice"] = json!(advice);
+                }
+                Error::Vendor(error)
+                    if error.message.starts_with("network is protected")
+                        || error.message == "network purpose is not editable" =>
+                {
+                    message.push_str("; --force does not help.");
+                    details = json!({"advice":"--force does not help."});
+                }
+                _ => {}
+            }
+            WireResponse::Err {
+                code: error.code().into(),
+                exit_code: error.exit_code(),
+                message,
+                details,
+            }
+        }
     }
 }
 
@@ -118,8 +149,8 @@ pub(crate) struct State {
     pub before_read: Option<Arc<dyn Fn(std::sync::Weak<Store>) + Send + Sync>>,
     #[cfg(test)]
     pub before_admin: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    pub adapter: Option<Arc<netman_core::testing::FakeAdapter>>,
+    #[cfg(any(test, feature = "testing"))]
+    pub adapter: Option<Arc<dyn netman_core::adapter::Adapter>>,
 }
 
 fn register_drain(engines: &mut Vec<Arc<ChangeDrain>>, drain: Arc<ChangeDrain>) {
@@ -150,7 +181,7 @@ impl State {
             before_read: None,
             #[cfg(test)]
             before_admin: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             adapter: None,
         }
     }
@@ -466,13 +497,13 @@ impl State {
         }
         let key = session.vault.secret(&config.api_key_secret)?;
         let adapter: Arc<dyn netman_core::adapter::Adapter> = {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             if let Some(adapter) = &self.adapter {
                 adapter.clone()
             } else {
                 Arc::new(UnifiAdapter::connect(config, key)?)
             }
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "testing")))]
             Arc::new(UnifiAdapter::connect(config, key)?)
         };
         let engine = Arc::new(Engine::new(
@@ -584,7 +615,15 @@ async fn execute(
             })
             .await
     } else {
-        engine.execute(op, request).await
+        let dry_run = request.options.dry_run;
+        let mut result = engine.execute(op, request).await?;
+        if op.class == OpClass::Config {
+            result["group"] = json!(op.group);
+            if dry_run {
+                result["message"] = json!("Dry run: nothing was sent.");
+            }
+        }
+        Ok(result)
     }
 }
 #[allow(clippy::needless_pass_by_value)] // Passed directly to Result::map_err.
@@ -1009,7 +1048,7 @@ mod tests {
         }));
         redact_response(&mut response, &[SecretString::from(secret.clone())]);
         assert!(
-            matches!(&response, WireResponse::Err { details, .. } if details == &json!({"reasons":["[redacted]"]}))
+            matches!(&response, WireResponse::Err { details, .. } if details["reasons"] == json!(["[redacted]"]) && details["advice"].as_str().is_some_and(|advice| advice.contains("--force")))
         );
         assert!(!serde_json::to_string(&response).unwrap().contains(&secret));
     }

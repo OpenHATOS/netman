@@ -3,6 +3,48 @@ use crate::model::{KindSchema, Settings, matches};
 use serde_json::Value;
 
 pub const REDACTED: &str = "[redacted]";
+pub const SECRET_KEYS: &[&str] = &[
+    "x_*",
+    "passphrase",
+    "password",
+    "presharedKey",
+    "privateKey",
+    "sae_psk",
+    "psk",
+    "private_preshared_keys",
+    "preshared_key",
+    "private_key",
+    "presharedKeys",
+    "personalWifiPassword",
+    "radius_secret",
+    "shared_secret",
+    "api_key",
+    "totp_token",
+    "preSharedKey",
+    "shared_key",
+    "dh_key",
+    "token",
+    "secret",
+    "certificatePem",
+    "certificate",
+    "csrf_token",
+    "ubic_2fa_token",
+    "syslog_key",
+    "guest_token",
+    "*_key",
+    "*_token",
+    "*_secret",
+    "*_password",
+    "*_passphrase",
+    "*_psk",
+    "!api_key_secret",
+    "!auth_header_secret",
+    "!public_key",
+    "!has_psk",
+    "!has_private_key",
+    "!has_preshared_key",
+];
+
 fn value(v: &Value, schema: &KindSchema) -> Value {
     match v {
         Value::Object(map) => Value::Object(settings(map, schema)),

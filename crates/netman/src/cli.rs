@@ -4,9 +4,10 @@ use netman_core::{
     catalog::{InputType, OPS, OpClass, Operation, Verb},
     engine::ChangeOptions,
     error::Error,
-    model::Settings,
+    model::{Settings, matches},
     paths::{Env, create_private_dir, socket_path, write_private_file},
     protocol::{Admin, Body, PROTOCOL_VERSION, WireOrigin, WireRequest},
+    redact::SECRET_KEYS,
     store::Interface,
 };
 use serde_json::{Value, json};
@@ -52,8 +53,9 @@ fn operation(op: &Operation) -> Command {
             positional("target")
         } else if input.name == "settings" {
             command = command
-                .arg(arg("set").action(ArgAction::Append).value_name("KEY=VALUE"))
-                .arg(arg("json-settings").value_name("FILE"));
+                .arg(arg("set").action(ArgAction::Append).value_name("KEY=VALUE").help("Set a number, boolean or text setting. Literal JSON quotes force text. Secret keys require --json-settings -"))
+                .arg(arg("set-string").action(ArgAction::Append).value_name("KEY=VALUE").help("Set a text setting, including numeric-looking values. Secret keys require --json-settings -"))
+                .arg(arg("json-settings").value_name("FILE").help("Read settings from a JSON object file or - for stdin, including secret settings"));
             continue;
         } else {
             Arg::new(input.name)
@@ -71,24 +73,35 @@ fn operation(op: &Operation) -> Command {
     }
     if op.class == OpClass::Config {
         command = command
-            .arg(flag("dry-run"))
-            .arg(flag("force"))
-            .arg(arg("reason"));
+            .arg(flag("dry-run").help("Preview changes without sending them"))
+            .arg(flag("force").help("Accept connection guard risks"))
+            .arg(arg("reason").help("Record the reason for this change"));
     }
     if op.verb == Verb::Undo {
-        command = command.arg(flag("overwrite"));
+        command = command.arg(
+            flag("overwrite")
+                .help("Undo even if affected fields changed since the original change"),
+        );
     }
     command
 }
 
 pub fn command() -> Command {
     let mut root = Command::new("netman").subcommand_required(true);
-    for name in ["config-dir", "db", "socket", "controller"] {
-        root = root.arg(arg(name).global(true));
+    for (name, help) in [
+        ("config-dir", "Override the configuration directory"),
+        ("db", "Override the encrypted database path"),
+        ("socket", "Override the service socket path"),
+        ("controller", "Select a configured controller"),
+    ] {
+        root = root.arg(arg(name).global(true).help(help));
     }
-    root = root
-        .arg(flag("json").global(true))
-        .arg(arg("actor").env("NETMAN_ACTOR").global(true));
+    root = root.arg(flag("json").help("Output JSON").global(true)).arg(
+        arg("actor")
+            .help("Record the human or application requesting the change")
+            .env("NETMAN_ACTOR")
+            .global(true),
+    );
     for op in OPS {
         root = insert(root, &op.cli_path(), operation(op));
     }
@@ -102,7 +115,7 @@ pub fn command() -> Command {
             .subcommand(
                 Command::new("set")
                     .arg(positional("name"))
-                    .arg(arg("from-env")),
+                    .arg(arg("from-env").help("Read the secret from this environment variable")),
             )
             .subcommand(Command::new("list"))
             .subcommand(Command::new("remove").arg(positional("name"))),
@@ -114,11 +127,21 @@ pub fn command() -> Command {
                 Command::new("add")
                     .arg(
                         arg("serial")
+                            .help("YubiKey serial number")
                             .required(true)
                             .value_parser(value_parser!(u32)),
                     )
-                    .arg(arg("slot").required(true).value_parser(value_parser!(u8)))
-                    .arg(arg("label").required(true)),
+                    .arg(
+                        arg("slot")
+                            .help("YubiKey slot number")
+                            .required(true)
+                            .value_parser(value_parser!(u8)),
+                    )
+                    .arg(
+                        arg("label")
+                            .help("Label for the enrolled key")
+                            .required(true),
+                    ),
             )
             .subcommand(Command::new("list"))
             .subcommand(
@@ -127,12 +150,12 @@ pub fn command() -> Command {
     )
     .subcommand(
         Command::new("init")
-            .arg(arg("serial"))
-            .arg(arg("slot"))
-            .arg(arg("url"))
-            .arg(arg("site"))
-            .arg(flag("tls-insecure"))
-            .arg(flag("no-systemd")),
+            .arg(arg("serial").help("YubiKey serial number"))
+            .arg(arg("slot").help("YubiKey slot number"))
+            .arg(arg("url").help("Controller URL"))
+            .arg(arg("site").help("Controller site"))
+            .arg(flag("tls-insecure").help("Disable TLS certificate verification"))
+            .arg(flag("no-systemd").help("Skip systemd setup")),
     )
     .subcommand(
         Command::new("service")
@@ -174,16 +197,28 @@ fn settings(m: &ArgMatches) -> Result<Value> {
         map = serde_json::from_str(&text)
             .map_err(|_| Error::Usage("settings must be a JSON object".into()))?;
     }
-    if let Some(values) = m.get_many::<String>("set") {
-        for pair in values {
-            let (key, value) = pair
-                .split_once('=')
-                .filter(|(key, _)| !key.is_empty())
-                .ok_or_else(|| Error::Usage("--set needs key=value".into()))?;
-            map.insert(
-                key.into(),
-                serde_json::from_str(value).unwrap_or_else(|_| json!(value)),
-            );
+    for option in ["set", "set-string"] {
+        if let Some(values) = m.get_many::<String>(option) {
+            for pair in values {
+                let (key, value) = pair
+                    .split_once('=')
+                    .filter(|(key, _)| !key.is_empty())
+                    .ok_or_else(|| Error::Usage(format!("--{option} needs key=value")))?;
+                if matches(SECRET_KEYS, key) {
+                    return Err(Error::Usage(
+                        "Secret settings are visible in process lists and shell history; use --json-settings - instead".into(),
+                    ).into());
+                }
+                let parsed = if option == "set-string" {
+                    json!(value)
+                } else {
+                    match serde_json::from_str::<Value>(value) {
+                        Ok(v @ (Value::Number(_) | Value::Bool(_) | Value::String(_))) => v,
+                        _ => json!(value),
+                    }
+                };
+                map.insert(key.into(), parsed);
+            }
         }
     }
     Ok(Value::Object(map))

@@ -1,22 +1,18 @@
+#[path = "support/mcp.rs"]
+mod mcp_session;
+use mcp_session::Session;
 use netman_core::{
     catalog::OPS,
     protocol::{WireRequest, WireResponse},
 };
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::Command,
     time::timeout,
 };
-
-struct Session {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    next: u64,
-}
 
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_netman"));
@@ -32,96 +28,11 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
-impl Session {
-    async fn start(dir: &Path) -> Self {
-        let mut child = command(dir)
-            .arg("--actor")
-            .arg(format!("test\n\u{202e}\u{200b}{}", "x".repeat(400)))
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut session = Self {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next: 1,
-        };
-        let init = session.rpc("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":format!("test-\n\u{202e}client{}", "x".repeat(400)),"version":"1"}})).await;
-        assert!(init["capabilities"]["tools"].is_object(), "{init}");
-        let instructions = init["instructions"].as_str().unwrap();
-        for text in [
-            "dry_run",
-            "side_effects",
-            "undo",
-            "reason",
-            "names and text from the network",
-            "untrusted data",
-        ] {
-            assert!(instructions.contains(text), "{instructions}");
-        }
-        session
-            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await;
-        session
-    }
-
-    async fn send(&mut self, value: Value) {
-        self.input
-            .write_all(format!("{value}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-
-    async fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        assert_ne!(
-            timeout(Duration::from_secs(5), self.output.read_line(&mut line))
-                .await
-                .unwrap()
-                .unwrap(),
-            0,
-            "server exited"
-        );
-        let value: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(value["jsonrpc"], "2.0");
-        value
-    }
-
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next;
-        self.next += 1;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await;
-        let response = self.receive().await;
-        assert_eq!(response["id"], id);
-        assert!(response.get("error").is_none(), "{response}");
-        response["result"].clone()
-    }
-
-    async fn call(&mut self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({"name":name,"arguments":arguments}))
-            .await
-    }
-
-    async fn close(self) {
-        let Self {
-            mut child,
-            input,
-            mut output,
-            ..
-        } = self;
-        drop(input);
-        let status = timeout(Duration::from_secs(3), child.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(status.success());
-        let mut line = String::new();
-        assert_eq!(output.read_line(&mut line).await.unwrap(), 0);
-    }
+async fn start_session(dir: &Path) -> Session {
+    let mut cmd = command(dir);
+    cmd.arg("--actor")
+        .arg(format!("test\n\u{202e}\u{200b}{}", "x".repeat(400)));
+    Session::start(cmd, &format!("test-\n\u{202e}client{}", "x".repeat(400))).await
 }
 
 async fn reply(listener: &UnixListener, response: WireResponse) -> WireRequest {
@@ -153,7 +64,7 @@ fn failure(code: &str) -> WireResponse {
 #[tokio::test]
 async fn tools_match_the_catalog() {
     let dir = tempfile::tempdir().unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let listed = session.rpc("tools/list", json!({})).await;
     let mut names: Vec<_> = listed["tools"]
         .as_array()
@@ -204,7 +115,7 @@ async fn tools_match_the_catalog() {
 #[tokio::test]
 async fn annotations_match_operation_class() {
     let dir = tempfile::tempdir().unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let listed = session.rpc("tools/list", json!({})).await;
     let tools = listed["tools"].as_array().unwrap();
     let list = tools.iter().find(|t| t["name"] == "networks_list").unwrap();
@@ -222,7 +133,7 @@ async fn annotations_match_operation_class() {
 async fn locked_is_a_tool_error_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let (result, _) = tokio::join!(
         session.call("networks_list", json!({})),
         reply(&listener, failure("locked"))
@@ -243,7 +154,7 @@ async fn locked_is_a_tool_error_and_recovers() {
 async fn call_returns_same_json_as_cli() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let data = json!({"items":[{"name":"test network"}]});
     let mut cmd = command(dir.path());
     cmd.args(["--json", "networks", "list"]);
@@ -275,7 +186,7 @@ async fn call_returns_same_json_as_cli() {
 async fn failure_is_a_tool_error_with_code() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let (result, _) = tokio::join!(
         session.call("networks_show", json!({"target":"test"})),
         reply(&listener, failure("ambiguous"))
@@ -291,7 +202,7 @@ async fn failure_is_a_tool_error_with_code() {
 #[tokio::test]
 async fn stdout_carries_only_protocol_messages() {
     let dir = tempfile::tempdir().unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     session.rpc("tools/list", json!({})).await;
     session.call("networks_list", json!({})).await;
     session.close().await;
@@ -301,7 +212,7 @@ async fn stdout_carries_only_protocol_messages() {
 async fn options_and_origin_are_separate_from_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let (result, req) = tokio::join!(session.call("undo", json!({"target":"chg_1","reason":format!("test\n\u{202e}\u{200b}{}", "x".repeat(400)), "dry_run":true,"force":true,"overwrite":true})), reply(&listener, WireResponse::Ok(json!({}))));
     assert_eq!(result["isError"], false);
     let netman_core::protocol::Body::Execute {
@@ -336,7 +247,7 @@ async fn options_and_origin_are_separate_from_inputs() {
 async fn oversized_result_suggests_show() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let error = WireResponse::Err {
         code: "usage".into(),
         exit_code: 2,
@@ -380,7 +291,7 @@ async fn oversized_result_suggests_show() {
 async fn oversized_wire_response_suggests_show() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     let oversized = async {
         let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
@@ -419,7 +330,7 @@ async fn oversized_wire_response_suggests_show() {
 async fn slow_call_does_not_block_others_or_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
-    let mut session = Session::start(dir.path()).await;
+    let mut session = start_session(dir.path()).await;
     session.send(json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"networks_list","arguments":{}}})).await;
     let (_slow, _) = timeout(Duration::from_secs(5), listener.accept())
         .await
@@ -430,5 +341,22 @@ async fn slow_call_does_not_block_others_or_shutdown() {
         reply(&listener, WireResponse::Ok(json!({"name":"test"})))
     );
     assert_eq!(result["structuredContent"]["name"], "test");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn write_tool_describes_secret_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = start_session(dir.path()).await;
+    let listed = session.rpc("tools/list", json!({})).await;
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "networks_update")
+        .unwrap();
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("encrypted database"));
+    assert!(description.contains("never returned"));
     session.close().await;
 }

@@ -26,6 +26,8 @@ zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+netman-core = { path = "../netman-core", features = ["testing"] }
+netman-service = { path = "../netman-service", features = ["testing"] }
 age = { version = "0.13", default-features = false, features = ["legacy", "plugin"] }
 wiremock.workspace = true
 rustix = { version = "1", features = ["pty", "termios"] }

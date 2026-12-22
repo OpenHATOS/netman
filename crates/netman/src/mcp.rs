@@ -42,7 +42,15 @@ fn tool(op: &Operation) -> Tool {
     let Value::Object(schema) = op.input_schema() else {
         unreachable!("catalog schemas are objects");
     };
-    Tool::new(op.tool_name(), op.description, schema).with_annotations(
+    let description = if op.inputs.iter().any(|input| input.name == "settings") {
+        format!(
+            "{}. Secret values in settings are accepted, never returned, and stored only in the encrypted database.",
+            op.description
+        )
+    } else {
+        op.description.to_owned()
+    };
+    Tool::new(op.tool_name(), description, schema).with_annotations(
         ToolAnnotations::new()
             .read_only(read)
             .destructive(matches!(op.verb, Verb::Delete | Verb::Update | Verb::Undo))
