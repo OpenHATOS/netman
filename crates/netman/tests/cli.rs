@@ -688,16 +688,19 @@ async fn interrupted_editor_removes_its_file_and_stale_folders() {
     let marker = f.dir.path().join("started");
     std::fs::write(
         &editor,
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$MARKER\"\nexec sleep 30\n",
+        "#!/bin/sh\ntrap 'printf terminated > \"$TERM_MARKER\"; exit 0' TERM\nprintf '%s' \"$1\" > \"$MARKER\"\nwhile :; do sleep 0.05; done\n",
     )
     .unwrap();
     std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let term_marker = f.dir.path().join("terminated");
     for signal in ["INT", "TERM", "HUP"] {
+        let _ = std::fs::remove_file(&term_marker);
         let _ = std::fs::remove_file(&marker);
         let mut cmd = f.cmd();
         cmd.args(["config", "edit"])
             .env("EDITOR", &editor)
-            .env("MARKER", &marker);
+            .env("MARKER", &marker)
+            .env("TERM_MARKER", &term_marker);
         let mut child = cmd.spawn().unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while !marker.exists() {
@@ -720,6 +723,7 @@ async fn interrupted_editor_removes_its_file_and_stale_folders() {
             .unwrap();
         assert!(!status.success());
         assert!(!std::path::Path::new(&path).exists());
+        assert_eq!(std::fs::read_to_string(&term_marker).unwrap(), "terminated");
         assert!(!runtime.join("netman-edit-stale").exists());
         assert!(runtime.join("unrelated").exists());
     }

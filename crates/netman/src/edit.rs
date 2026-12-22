@@ -88,7 +88,19 @@ async fn run_editor(program: &str, args: &[String], file: &Path) -> Result<()> {
         }
         return Err(Error::Config("editor failed".into()).into());
     }
-    child.kill().await.map_err(|_| local_error())?;
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?))
+    {
+        // The editor may need to restore the terminal before exiting.
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => {
+            status.map_err(|_| local_error())?;
+        }
+        Err(_) => child.kill().await.map_err(|_| local_error())?,
+    }
     Err(Error::Config("editor interrupted".into()).into())
 }
 
