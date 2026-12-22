@@ -20,7 +20,6 @@ pub struct UnifiAdapter {
     client: Client,
     controller: reqwest::Url,
     local_ip: Option<IpAddr>,
-    detail_retry_delays: [Duration; 3],
 }
 
 impl UnifiAdapter {
@@ -45,17 +44,12 @@ impl UnifiAdapter {
             client: Client::connect(cfg, key, timeout)?,
             controller: cfg.url.clone(),
             local_ip: None,
-            detail_retry_delays: [
-                Duration::from_millis(250),
-                Duration::from_millis(500),
-                Duration::from_secs(1),
-            ],
         })
     }
-    /// Override detail retry delays (for example, for mock console tests).
+    /// Override official GET retry delays (for example, for mock console tests).
     #[must_use]
-    pub fn with_detail_retry_delays(mut self, delays: [Duration; 3]) -> Self {
-        self.detail_retry_delays = delays;
+    pub fn with_official_retry_delays(mut self, delays: [Duration; 4]) -> Self {
+        self.client.official_retry_delays = delays;
         self
     }
     /// Override the local address used to identify this computer.
@@ -115,36 +109,13 @@ impl Adapter for UnifiAdapter {
             return Ok(None);
         };
         if let Some(path) = kinds::official_detail(&r) {
-            let mut delays = self.detail_retry_delays.into_iter();
-            let detail = loop {
-                let read = self
-                    .client
-                    .official(Method::GET, &path, None)
-                    .await
-                    .and_then(|detail| {
-                        detail.as_object().cloned().ok_or_else(|| {
-                            netman_error(Delivery::Unknown, "invalid official resource")
-                        })
-                    });
-                match read {
-                    Ok(detail) => break detail,
-                    Err(error) => {
-                        let status = error
-                            .message
-                            .strip_prefix("HTTP ")
-                            .and_then(|message| message.get(..3));
-                        if matches!(status, Some("401" | "403")) {
-                            return Err(error);
-                        }
-                        if let Some(delay) = delays.next() {
-                            tokio::time::sleep(delay).await;
-                        } else if status == Some("404") {
-                            return Ok(Some(r));
-                        } else {
-                            return Err(error);
-                        }
-                    }
-                }
+            let detail = match self.client.official_detail(&path).await {
+                Ok(detail) => detail
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| netman_error(Delivery::Unknown, "invalid official resource"))?,
+                Err(error) if client::http_status(&error) == Some(404) => return Ok(Some(r)),
+                Err(error) => return Err(error),
             };
             r.official = Some(detail);
         }
@@ -216,7 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_detail_retry_delays() {
+    fn default_official_retry_delays() {
         let cfg = ControllerConfig {
             vendor: "unifi".into(),
             url: "http://127.0.0.1:9".parse().unwrap(),
@@ -227,11 +198,12 @@ mod tests {
         };
         let adapter = UnifiAdapter::connect(&cfg, "invented-key".into()).unwrap();
         assert_eq!(
-            adapter.detail_retry_delays,
+            adapter.client.official_retry_delays,
             [
                 Duration::from_millis(250),
                 Duration::from_millis(500),
-                Duration::from_secs(1)
+                Duration::from_secs(1),
+                Duration::from_secs(2)
             ]
         );
     }

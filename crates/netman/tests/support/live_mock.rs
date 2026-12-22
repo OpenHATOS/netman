@@ -28,13 +28,22 @@ async fn live_console_with_detail_errors(
     side_effect: bool,
     detail_errors: Option<(u16, usize)>,
 ) -> (Fixture, MockServer, Records, JoinHandle<Result<()>>) {
+    live_console_with_errors(side_effect, detail_errors, 0, 0).await
+}
+
+async fn live_console_with_errors(
+    side_effect: bool,
+    detail_errors: Option<(u16, usize)>,
+    list_errors: usize,
+    lingering_policy: usize,
+) -> (Fixture, MockServer, Records, JoinHandle<Result<()>>) {
     let mock = MockServer::start().await;
     let records = Arc::new(std::sync::Mutex::new(vec![
         json!({"_id":"management","external_id":"management-external","name":"Mock management","purpose":"corporate","vlan":3900,"ip_subnet":"127.0.0.1/24","dhcpd_enabled":false}),
         json!({"_id":"overlap","external_id":"overlap-external","name":"Mock overlap","purpose":"corporate","vlan":10,"ip_subnet":"10.213.0.1/23"}),
     ]));
     mount_networks(&mock, &records, side_effect, detail_errors).await;
-    mount_auxiliary(&mock, &records).await;
+    mount_auxiliary(&mock, &records, list_errors, lingering_policy).await;
     mount_info(&mock, "11.1.61", "default").await;
     let mut f = Fixture::new();
     f.options.poll = Duration::from_millis(500);
@@ -139,7 +148,12 @@ async fn mount_networks(
         .await;
 }
 
-async fn mount_auxiliary(mock: &MockServer, records: &Records) {
+async fn mount_auxiliary(
+    mock: &MockServer,
+    records: &Records,
+    list_errors: usize,
+    lingering_policy: usize,
+) {
     for (endpoint, data) in [
         (
             "stat/sta",
@@ -164,18 +178,32 @@ async fn mount_auxiliary(mock: &MockServer, records: &Records) {
     }
     for endpoint in ["firewall/zones", "firewall/policies"] {
         let state = records.clone();
+        let read_counts = std::sync::Mutex::new((String::new(), 0_usize, 0_usize));
         Mock::given(method("GET"))
             .and(path(format!(
                 "/proxy/network/integration/v1/sites/site-1/{endpoint}"
             )))
             .respond_with(move |_: &wiremock::Request| {
                 let mut data = vec![json!({"id":"mock-1","name":"Mock resource"})];
+                let state = state.lock().unwrap();
+                let current = state
+                    .iter()
+                    .find(|n| n["name"].as_str().unwrap().starts_with("netman-test-"));
+                let mut reads = read_counts.lock().unwrap();
+                if let Some(network) = current {
+                    let id = network["external_id"].as_str().unwrap();
+                    if reads.0 != id {
+                        *reads = (id.to_owned(), 0, 0);
+                    }
+                    reads.1 += 1;
+                    if reads.1 <= list_errors {
+                        return ResponseTemplate::new(422);
+                    }
+                } else if !reads.0.is_empty() {
+                    reads.2 += 1;
+                }
                 if endpoint == "firewall/policies"
-                    && state
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|n| n["name"].as_str().unwrap().starts_with("netman-test-"))
+                    && (current.is_some() || (!reads.0.is_empty() && reads.2 <= lingering_policy))
                 {
                     data.push(json!({"id":"automatic-1","name":"Mock automatic policy"}));
                 }
@@ -857,7 +885,7 @@ async fn live_sequence_handles_delayed_official_details() {
         (404, 2, true),
         (500, 2, true),
         (404, 5, true),
-        (500, 8, false),
+        (500, 10, false),
     ] {
         let (f, mock, records, _task) =
             live_console_with_detail_errors(false, Some((status, count))).await;
@@ -1038,6 +1066,8 @@ async fn live_missing_official_detail_withholds_vendor_message() {
     assert!(!output.contains(&invented));
     assert!(output.contains("HTTP 400: controller message withheld"));
     let mut mcp = super::start_write_mcp(&f).await;
+    // Two detail reads may each exhaust all four retry delays.
+    mcp.response_timeout = Duration::from_secs(15);
     let result = mcp
         .call(
             "networks_update",
@@ -1197,4 +1227,80 @@ async fn fresh_read_preserves_refusal_and_withholds_controller_detail() {
     mcp.close().await;
     assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn live_sequence_retries_official_lists() {
+    check_auxiliary_settlement(2, 0, true, "").await;
+}
+
+#[tokio::test]
+async fn live_sequence_exhausts_official_list_retries_and_cleans_up() {
+    check_auxiliary_settlement(5, 0, false, "vendor HTTP 422").await;
+}
+
+#[tokio::test]
+async fn live_sequence_waits_for_official_policy_settlement() {
+    check_auxiliary_settlement(0, 2, true, "").await;
+}
+
+#[tokio::test]
+async fn live_sequence_rejects_lasting_official_policy_difference() {
+    check_auxiliary_settlement(
+        0,
+        usize::MAX,
+        false,
+        "different names/count: unifi_firewall_policies_list",
+    )
+    .await;
+}
+
+async fn check_auxiliary_settlement(
+    list_errors: usize,
+    lingering: usize,
+    succeeds: bool,
+    message: &str,
+) {
+    let (f, mock, records, _task) =
+        live_console_with_errors(false, None, list_errors, lingering).await;
+    let before = records.lock().unwrap().clone();
+    let socket = f.socket();
+    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wait_log = waits.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        live::run_with(
+            &socket,
+            |tool, inputs, timeout| live::socket_call(&socket, tool, inputs, timeout),
+            &AtomicBool::new(false),
+            |delay| wait_log.lock().unwrap().push(delay),
+            |_| {},
+        );
+    })
+    .await;
+    assert_eq!(*records.lock().unwrap(), before);
+    assert_eq!(
+        result.is_ok(),
+        succeeds,
+        "list errors {list_errors}, lingering {lingering}"
+    );
+    if let Err(error) = result {
+        let panic = error.into_panic();
+        assert!(panic.downcast_ref::<String>().unwrap().contains(message));
+    }
+    {
+        let waits = waits.lock().unwrap();
+        if lingering == 2 {
+            assert_eq!(*waits, vec![Duration::from_secs(3); 2]);
+        } else if lingering == usize::MAX {
+            assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(15));
+        }
+    }
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .count(),
+        if list_errors > 4 { 1 } else { 2 }
+    );
 }

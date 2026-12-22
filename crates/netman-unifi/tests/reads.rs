@@ -669,7 +669,7 @@ async fn official_pages_reject_repeated_ids() {
 
 #[tokio::test]
 async fn official_detail_retry_and_fallback() {
-    for status in [404, 500, 401, 403] {
+    for status in [404, 422, 500, 502, 503, 504, 400, 401, 403, 429] {
         let s = MockServer::start().await;
         sites(&s).await;
         legacy(
@@ -683,11 +683,15 @@ async fn official_detail_retry_and_fallback() {
                 "/proxy/network/integration/v1/sites/site-1/networks/ext",
             ))
             .respond_with(ResponseTemplate::new(status))
-            .expect(if status == 401 || status == 403 { 1 } else { 4 })
+            .expect(if matches!(status, 400 | 401 | 403 | 429) {
+                1
+            } else {
+                5
+            })
             .mount(&s)
             .await;
         let result = adapter(&s, "default")
-            .with_detail_retry_delays([std::time::Duration::ZERO; 3])
+            .with_official_retry_delays([std::time::Duration::ZERO; 4])
             .get(Kind::Networks, "ext")
             .await;
         if status == 404 {
@@ -705,4 +709,78 @@ async fn official_detail_retry_and_fallback() {
         }
         s.verify().await;
     }
+}
+
+#[tokio::test]
+async fn official_list_retries_each_page_and_preserves_first_error() {
+    for status in [404, 422, 500, 502, 503, 504, 400, 401, 403, 429] {
+        let s = MockServer::start().await;
+        sites(&s).await;
+        let endpoint = "/proxy/network/integration/v1/sites/site-1/dns/policies";
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"id":"first","domain":"host.invalid"}],"totalCount":2}),
+            ))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let retries = matches!(status, 422 | 500 | 502 | 503 | 504);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(query_param("offset", "1"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(if n == 0 { status } else { 503 })
+            })
+            .expect(if retries { 5 } else { 1 })
+            .mount(&s)
+            .await;
+        let error = adapter(&s, "default")
+            .with_official_retry_delays([std::time::Duration::ZERO; 4])
+            .list(Kind::Dns)
+            .await
+            .unwrap_err();
+        assert!(error.message.starts_with(&format!("HTTP {status}")));
+        s.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn official_detail_does_not_retry_timeout() {
+    let s = MockServer::start().await;
+    sites(&s).await;
+    legacy(
+        &s,
+        "rest/networkconf",
+        json!([{"_id":"n1","external_id":"ext","name":"lab","purpose":"corporate"}]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-1/networks/ext",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(2)))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let adapter = UnifiAdapter::connect_with_timeout(
+        &ControllerConfig {
+            vendor: "unifi".into(),
+            url: s.uri().parse().unwrap(),
+            site: "default".into(),
+            api_key_secret: "test-reference".into(),
+            ca_file: None,
+            tls_insecure: false,
+        },
+        KEY.into(),
+        std::time::Duration::from_millis(500),
+    )
+    .unwrap()
+    .with_official_retry_delays([std::time::Duration::ZERO; 4]);
+    let error = adapter.get(Kind::Networks, "ext").await.unwrap_err();
+    assert!(error.message.contains("timed out"));
+    s.verify().await;
 }

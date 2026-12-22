@@ -799,12 +799,26 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             fields(&after[&id], &value, &["settings"]);
             fields(&after[&id]["settings"], &value["settings"], &[]);
         }
-        let after_aux = self.aux();
-        for (index, tool) in AUXILIARY.iter().enumerate() {
-            assert!(
-                before_aux[index] == after_aux[index],
-                "different names/count: {tool}"
-            );
+        let interval = Duration::from_secs(3);
+        let limit = Duration::from_secs(15);
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        loop {
+            let after_aux = self.aux();
+            if before_aux == after_aux {
+                return;
+            }
+            if started.elapsed().max(waited) >= limit {
+                for (index, tool) in AUXILIARY.iter().enumerate() {
+                    assert!(
+                        before_aux[index] == after_aux[index],
+                        "different names/count: {tool}"
+                    );
+                }
+            }
+            let delay = interval.min(limit.saturating_sub(started.elapsed().max(waited)));
+            (self.wait)(delay);
+            waited += delay;
         }
     }
 }

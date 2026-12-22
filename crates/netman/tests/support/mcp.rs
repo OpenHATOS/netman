@@ -8,6 +8,7 @@ use tokio::{
 
 pub struct Session {
     pub child: Child,
+    pub response_timeout: Duration,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next: u64,
@@ -26,6 +27,7 @@ impl Session {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
+            response_timeout: Duration::from_secs(5),
             next: 1,
         };
         let init = session.rpc("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":client_name,"version":"1"}})).await;
@@ -57,7 +59,7 @@ impl Session {
     pub async fn receive(&mut self) -> Value {
         let mut line = String::new();
         assert_ne!(
-            timeout(Duration::from_secs(5), self.output.read_line(&mut line))
+            timeout(self.response_timeout, self.output.read_line(&mut line))
                 .await
                 .unwrap()
                 .unwrap(),

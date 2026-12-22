@@ -20,6 +20,7 @@ pub struct Client {
     site: String,
     site_id: OnceCell<String>,
     key: SecretString,
+    pub(crate) official_retry_delays: [Duration; 4],
 }
 
 pub fn netman_error(delivery: Delivery, message: impl Into<String>) -> VendorError {
@@ -69,6 +70,15 @@ fn transport_error(
     } else {
         netman_error(Delivery::Unknown, "controller request failed")
     }
+}
+
+pub(crate) fn http_status(error: &VendorError) -> Option<u16> {
+    error.message.strip_prefix("HTTP ")?.get(..3)?.parse().ok()
+}
+
+fn retryable(error: &VendorError, detail: bool) -> bool {
+    matches!(http_status(error), Some(422 | 500 | 502 | 503 | 504))
+        || (detail && http_status(error) == Some(404))
 }
 
 fn status_error(status: u16) -> VendorError {
@@ -172,6 +182,12 @@ impl Client {
             site: cfg.site.clone(),
             site_id: OnceCell::new(),
             key,
+            official_retry_delays: [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ],
         })
     }
 
@@ -386,6 +402,35 @@ impl Client {
         .await
     }
 
+    async fn official_get(
+        &self,
+        path: &str,
+        detail: bool,
+    ) -> std::result::Result<Value, VendorError> {
+        let original = match self.raw(Method::GET, path, None, true).await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !retryable(&original, detail) {
+            return Err(original);
+        }
+        for delay in self.official_retry_delays {
+            tokio::time::sleep(delay).await;
+            match self.raw(Method::GET, path, None, true).await {
+                Ok(value) => return Ok(value),
+                Err(error) if retryable(&error, detail) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(original)
+    }
+
+    pub async fn official_detail(&self, path: &str) -> std::result::Result<Value, VendorError> {
+        let site = self.site_id().await?;
+        self.official_get(&format!("integration/v1/sites/{site}/{path}"), true)
+            .await
+    }
+
     pub async fn official_all(&self, path: &str) -> std::result::Result<Vec<Value>, VendorError> {
         let site = self.site_id().await?;
         self.pages(&format!("integration/v1/sites/{site}/{path}"))
@@ -398,12 +443,7 @@ impl Client {
         loop {
             let offset = items.len();
             let page = self
-                .raw(
-                    Method::GET,
-                    &format!("{path}?offset={offset}&limit=200"),
-                    None,
-                    true,
-                )
+                .official_get(&format!("{path}?offset={offset}&limit=200"), false)
                 .await?;
             let data = array(&page)?;
             let empty = data.is_empty();
@@ -467,6 +507,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[tokio::test]
+    async fn official_writes_never_retry() {
+        for status in [422, 503] {
+            let s = MockServer::start().await;
+            let cfg = ControllerConfig {
+                vendor: "unifi".into(),
+                url: s.uri().parse().unwrap(),
+                site: "default".into(),
+                api_key_secret: "ref".into(),
+                ca_file: None,
+                tls_insecure: false,
+            };
+            let client =
+                Client::connect(&cfg, "example-value".into(), Duration::from_secs(30)).unwrap();
+            client.site_id.set("site-1".into()).unwrap();
+            for verb in [Method::POST, Method::PUT, Method::DELETE] {
+                Mock::given(method(verb.as_str()))
+                    .respond_with(ResponseTemplate::new(status))
+                    .expect(1)
+                    .mount(&s)
+                    .await;
+                let error = client
+                    .official(verb, "networks/n1", None)
+                    .await
+                    .unwrap_err();
+                assert!(error.message.starts_with(&format!("HTTP {status}")));
+            }
+            s.verify().await;
+        }
+    }
 
     #[test]
     fn self_signed_certificate_error_names_the_settings() {
