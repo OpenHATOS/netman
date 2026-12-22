@@ -1195,6 +1195,7 @@ async fn unknown_outcome_exits_5_with_change_id() {
     assert_eq!(error["error"]["details"]["change_id"], "chg_0001");
     let advice = error["error"]["details"]["advice"].as_str().unwrap();
     assert!(advice.contains("10 seconds"));
+    assert!(!advice.contains("with changes_show with"));
     assert!(advice.contains("netman changes show chg_0001"));
     assert!(!error.to_string().contains("--force"));
     let o = f
@@ -1629,6 +1630,7 @@ async fn mcp_unknown_outcome_includes_advice() {
     );
     let advice = error["details"]["advice"].as_str().unwrap();
     assert!(advice.contains("10 seconds"));
+    assert!(!advice.contains("with changes_show with"));
     assert!(advice.contains("changes_show"));
     assert!(!error.to_string().contains("force"));
     assert_eq!(

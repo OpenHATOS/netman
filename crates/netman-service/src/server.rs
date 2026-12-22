@@ -50,7 +50,7 @@ fn reply_for(result: Result<Value>, interface: Interface) -> WireResponse {
             };
             let show = |change_id: &str| match interface {
                 Interface::Cli => format!("netman changes show {change_id}"),
-                Interface::Mcp => format!("changes_show with target {change_id}"),
+                Interface::Mcp => format!("changes_show (target {change_id})"),
             };
             let advice = match &error {
                 Error::Refused { reasons } => {
