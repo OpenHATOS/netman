@@ -127,9 +127,11 @@ impl Engine {
             .adapter
             .list(c.new.kind)
             .await
-            .map_err(|mut error| {
-                error.message = "Could not check for duplicate resource".into();
-                Error::Vendor(error)
+            .map_err(|error| {
+                Error::Vendor(crate::error::VendorError::netman(
+                    error.delivery,
+                    "Could not check for duplicate resource",
+                ))
             })?
             .iter()
             .any(|r| r.name == before.name)

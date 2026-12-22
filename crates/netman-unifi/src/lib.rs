@@ -4,7 +4,7 @@ mod kinds;
 mod networks;
 
 use async_trait::async_trait;
-use client::{Client, failure, unsupported};
+use client::{Client, netman_error, unsupported};
 use netman_core::{
     adapter::{Adapter, ControllerInfo, GuardFinding, Planned},
     catalog::{Operation, Verb},
@@ -90,7 +90,7 @@ impl Adapter for UnifiAdapter {
         let info = self.client.info().await?;
         let version = info["applicationVersion"]
             .as_str()
-            .ok_or_else(|| failure(Delivery::Unknown, "missing application version"))?
+            .ok_or_else(|| netman_error(Delivery::Unknown, "missing application version"))?
             .to_owned();
         Ok(ControllerInfo {
             version,
@@ -117,15 +117,15 @@ impl Adapter for UnifiAdapter {
         if let Some(path) = kinds::official_detail(&r) {
             let mut delays = self.detail_retry_delays.into_iter();
             let detail = loop {
-                let read =
-                    self.client
-                        .official(Method::GET, &path, None)
-                        .await
-                        .and_then(|detail| {
-                            detail.as_object().cloned().ok_or_else(|| {
-                                failure(Delivery::Unknown, "invalid official resource")
-                            })
-                        });
+                let read = self
+                    .client
+                    .official(Method::GET, &path, None)
+                    .await
+                    .and_then(|detail| {
+                        detail.as_object().cloned().ok_or_else(|| {
+                            netman_error(Delivery::Unknown, "invalid official resource")
+                        })
+                    });
                 match read {
                     Ok(detail) => break detail,
                     Err(error) => {

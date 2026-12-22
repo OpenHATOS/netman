@@ -22,19 +22,16 @@ pub struct Client {
     key: SecretString,
 }
 
-pub fn failure(delivery: Delivery, message: impl Into<String>) -> VendorError {
-    VendorError {
-        delivery,
-        message: message.into(),
-    }
+pub fn netman_error(delivery: Delivery, message: impl Into<String>) -> VendorError {
+    VendorError::netman(delivery, message)
 }
 
 pub fn unsupported() -> VendorError {
-    failure(Delivery::Rejected, "not supported yet")
+    netman_error(Delivery::Rejected, "not supported yet")
 }
 
 fn tls_error() -> VendorError {
-    failure(
+    netman_error(
         Delivery::NotSent,
         "TLS certificate verification failed; check ca_file and tls_insecure",
     )
@@ -64,24 +61,24 @@ fn transport_error(
     if connect && certificate_error(error) {
         tls_error()
     } else if timeout {
-        failure(Delivery::Unknown, "request timed out")
+        netman_error(Delivery::Unknown, "request timed out")
     } else if connect {
-        failure(Delivery::NotSent, "connection failed")
+        netman_error(Delivery::NotSent, "connection failed")
     } else if let Some(status) = status {
         status_error(status)
     } else {
-        failure(Delivery::Unknown, "controller request failed")
+        netman_error(Delivery::Unknown, "controller request failed")
     }
 }
 
 fn status_error(status: u16) -> VendorError {
     if status == 401 || status == 403 {
-        return failure(
+        return netman_error(
             Delivery::Rejected,
             format!("HTTP {status}: API key was refused"),
         );
     }
-    failure(
+    netman_error(
         if (400..500).contains(&status) {
             Delivery::Rejected
         } else {
@@ -101,7 +98,7 @@ fn map_error(error: &unifly_api::Error) -> VendorError {
             e.is_connect(),
             e.status().map(|s| s.as_u16()),
         ),
-        ApiError::Timeout { .. } => failure(Delivery::Unknown, "request timed out"),
+        ApiError::Timeout { .. } => netman_error(Delivery::Unknown, "request timed out"),
         ApiError::InvalidApiKey | ApiError::Authentication { .. } | ApiError::SessionExpired => {
             status_error(401)
         }
@@ -112,10 +109,10 @@ fn map_error(error: &unifly_api::Error) -> VendorError {
             .and_then(|s| s.get(..3))
             .and_then(|s| s.parse().ok())
             .map_or_else(
-                || failure(Delivery::Rejected, "controller rejected request"),
+                || netman_error(Delivery::Rejected, "controller rejected request"),
                 status_error,
             ),
-        _ => failure(Delivery::Unknown, "controller request failed"),
+        _ => netman_error(Delivery::Unknown, "controller request failed"),
     }
 }
 
@@ -123,7 +120,7 @@ fn array(value: &Value) -> std::result::Result<Vec<Value>, VendorError> {
     value["data"]
         .as_array()
         .cloned()
-        .ok_or_else(|| failure(Delivery::Unknown, "invalid controller data"))
+        .ok_or_else(|| netman_error(Delivery::Unknown, "invalid controller data"))
 }
 
 impl Client {
@@ -293,8 +290,7 @@ impl Client {
         }
         for detail in details {
             if let Some(message) = self.safe_message(&detail, body) {
-                mapped.message.push_str(": ");
-                mapped.message.push_str(&message);
+                mapped.append_controller_text(&message);
             }
         }
     }
@@ -308,7 +304,10 @@ impl Client {
         // unifly raw_delete discards the response body, so it cannot validate
         // a legacy envelope. Deletes must use the official API.
         if method == Method::DELETE {
-            return Err(failure(Delivery::Rejected, "legacy DELETE is unsupported"));
+            return Err(netman_error(
+                Delivery::Rejected,
+                "legacy DELETE is unsupported",
+            ));
         }
         let value = self
             .raw(method, &format!("api/s/{}/{path}", self.site), body, false)
@@ -320,17 +319,19 @@ impl Client {
             .and_then(|v| v.get("rc"))
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                failure(
+                netman_error(
                     Delivery::Unknown,
                     "invalid legacy envelope: missing or invalid meta.rc",
                 )
             })?;
         if rc != "ok" {
-            let message = value["meta"]["msg"]
+            return Err(value["meta"]["msg"]
                 .as_str()
                 .and_then(|msg| self.safe_message(msg, body))
-                .unwrap_or_else(|| "controller rejected request".into());
-            return Err(failure(Delivery::Rejected, message));
+                .map_or_else(
+                    || netman_error(Delivery::Rejected, "controller rejected request"),
+                    |message| VendorError::new(Delivery::Rejected, message),
+                ));
         }
         array(&value)
     }
@@ -352,10 +353,12 @@ impl Client {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let site = self.safe_message(&self.site, None).unwrap_or_default();
-                        failure(
+                        let mut error = netman_error(
                             Delivery::Rejected,
-                            format!("unknown site {site}; available sites: {names}"),
-                        )
+                            format!("unknown site {site}; available sites"),
+                        );
+                        error.append_controller_text(&names);
+                        error
                     })
             })
             .await
@@ -408,7 +411,7 @@ impl Client {
                 if let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty())
                     && !seen_ids.insert(id.to_owned())
                 {
-                    return Err(failure(
+                    return Err(netman_error(
                         Delivery::Unknown,
                         "duplicate ID in controller pages",
                     ));
@@ -417,12 +420,15 @@ impl Client {
             items.extend(data);
             let total = page["totalCount"]
                 .as_u64()
-                .ok_or_else(|| failure(Delivery::Unknown, "invalid controller page count"))?;
+                .ok_or_else(|| netman_error(Delivery::Unknown, "invalid controller page count"))?;
             if items.len() as u64 >= total {
                 return Ok(items);
             }
             if empty {
-                return Err(failure(Delivery::Unknown, "incomplete controller page"));
+                return Err(netman_error(
+                    Delivery::Unknown,
+                    "incomplete controller page",
+                ));
             }
         }
     }

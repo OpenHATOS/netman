@@ -214,10 +214,7 @@ impl FakeAdapter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(name.into());
         if state.offline {
-            return Err(VendorError {
-                message: "fake adapter offline".into(),
-                delivery: Delivery::NotSent,
-            });
+            return Err(VendorError::new(Delivery::NotSent, "fake adapter offline"));
         }
         #[cfg(test)]
         if ["create", "update", "delete"].contains(&name) && state.offline_after_write {
@@ -232,10 +229,7 @@ impl FakeAdapter {
 }
 
 fn missing() -> VendorError {
-    VendorError {
-        message: "resource not found".into(),
-        delivery: Delivery::Rejected,
-    }
+    VendorError::new(Delivery::Rejected, "resource not found")
 }
 
 fn completed(state: &mut State) -> Result<(), VendorError> {
@@ -446,10 +440,7 @@ mod tests {
     use serde_json::json;
 
     fn error() -> VendorError {
-        VendorError {
-            message: "invented failure".into(),
-            delivery: Delivery::Unknown,
-        }
+        VendorError::new(Delivery::Unknown, "invented failure")
     }
 
     #[tokio::test]

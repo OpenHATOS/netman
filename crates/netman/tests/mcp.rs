@@ -87,6 +87,14 @@ async fn tools_match_the_catalog() {
             .find(|tool| tool["name"] == op.tool_name())
             .unwrap();
         assert_eq!(tool["inputSchema"], op.input_schema());
+        if op.class == netman_core::catalog::OpClass::Config {
+            assert!(
+                tool["inputSchema"]["properties"]["force"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("still settling or unreadable")
+            );
+        }
     }
     for admin in [
         "init",

@@ -276,23 +276,7 @@ fn result_not_stored(id: i64) -> Error {
         change_id: format_id(id),
     }
 }
-fn vendor_message(
-    message: String,
-    secrets: &[String],
-    short: &[String],
-    detail_missing: bool,
-) -> String {
-    if detail_missing {
-        // Values unique to the unavailable detail could appear in a vendor message.
-        return message
-            .strip_prefix("HTTP ")
-            .and_then(|message| message.get(..3))
-            .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
-            .map_or_else(
-                || "controller message withheld".into(),
-                |status| format!("HTTP {status}: controller message withheld"),
-            );
-    }
+fn vendor_message(message: String, secrets: &[String], short: &[String]) -> String {
     // A short string is only sensitive when it appears as a whole word.
     if short.iter().any(|secret| {
         message.match_indices(secret).any(|(start, matched)| {
@@ -315,8 +299,20 @@ pub(crate) fn sanitized_error(
     short: &[String],
     detail_missing: bool,
 ) -> Error {
-    e.message = vendor_message(e.message, secrets, short, detail_missing);
+    sanitize_vendor_message(&mut e, secrets, short, detail_missing);
     Error::Vendor(e)
+}
+
+fn sanitize_vendor_message(
+    error: &mut VendorError,
+    secrets: &[String],
+    short: &[String],
+    detail_missing: bool,
+) {
+    if detail_missing {
+        error.withhold_controller_text();
+    }
+    error.message = vendor_message(std::mem::take(&mut error.message), secrets, short);
 }
 
 #[derive(Debug, Default)]
@@ -854,13 +850,13 @@ impl Engine {
             GuardFinding::Safe => {}
             GuardFinding::Protected(reason) => {
                 return Err(Error::Protected {
-                    reason: vendor_message(reason, &secrets, &short, false),
+                    reason: vendor_message(reason, &secrets, &short),
                 });
             }
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
                     .into_iter()
-                    .map(|r| vendor_message(r, &secrets, &short, false))
+                    .map(|r| vendor_message(r, &secrets, &short))
                     .collect();
                 if !o.force && !o.dry_run {
                     return Err(Error::Refused { reasons });
@@ -870,7 +866,7 @@ impl Engine {
             GuardFinding::PathUnknown(reason) => {
                 result
                     .warnings
-                    .push(vendor_message(reason, &secrets, &short, false));
+                    .push(vendor_message(reason, &secrets, &short));
             }
         }
         if o.dry_run {
@@ -956,7 +952,7 @@ impl Engine {
                 }
             }
             Err(mut error) => {
-                error.message = vendor_message(error.message, &secrets, &short, detail_missing);
+                sanitize_vendor_message(&mut error, &secrets, &short, detail_missing);
                 if error.delivery != Delivery::Unknown {
                     self.store
                         .finish(

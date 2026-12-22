@@ -86,7 +86,7 @@ impl Operation {
         }
         if self.class == OpClass::Config {
             properties.insert("dry_run".into(), json!({"type":"boolean"}));
-            properties.insert("force".into(), json!({"type":"boolean","description":"Accept connection guard risks or override an unsettled earlier change"}));
+            properties.insert("force".into(), json!({"type":"boolean","description":"Accept connection guard risks or override an earlier change still settling or unreadable"}));
             properties.insert("reason".into(), json!({"type":"string"}));
         }
         if self.verb == Verb::Undo {

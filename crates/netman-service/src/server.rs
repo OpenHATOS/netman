@@ -415,7 +415,13 @@ impl State {
                 if vault.database_warning() { warnings.push("database was missing; vault predates database tracking".into()); }
                 warnings.extend(vault.ignored_keys().iter().map(|key| format!("ignored key: {}", key.label)));
             }
-            if !self.options.db.exists() { warnings.push(format!("database missing: {}", self.options.db.display())); }
+            if !self.options.db.exists() {
+                if vault.is_none() {
+                    warnings.push(format!("database has not been opened at {}", self.options.db.display()));
+                } else if vault.is_some_and(|v| v.database_created() != Some(false)) {
+                    warnings.push(format!("database missing: {}", self.options.db.display()));
+                }
+            }
             if enrolled == 1 { warnings.push("only one enrolled key".into()); }
             json!({"unlocked":vault.is_some(), "key":vault.map(|v| &v.unlocked_by().label), "enrolled_keys":enrolled, "warnings":warnings})
         });

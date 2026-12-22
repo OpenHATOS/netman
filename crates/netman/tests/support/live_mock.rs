@@ -1146,3 +1146,55 @@ async fn live_unknown_update_settles_without_official_detail() {
     assert_eq!(change["finish"]["outcome"], "succeeded");
     assert_eq!(change["finish"]["after"]["settings"]["vlan"], 30);
 }
+
+#[tokio::test]
+async fn fresh_read_preserves_refusal_and_withholds_controller_detail() {
+    let (f, mock, _records, task) = live_console(false).await;
+    let invented = ["official", "only", "fictional"].join("-");
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let response_text = invented.clone();
+    Mock::given(method("GET"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-1/networks/overlap-external",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            if count.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":"overlap-external","name":"Mock overlap"}))
+            } else {
+                ResponseTemplate::new(401).set_body_json(json!({"message":response_text}))
+            }
+        })
+        .with_priority(1)
+        .expect(4)
+        .mount(&mock)
+        .await;
+    let output = f
+        .cli(&["networks", "update", "overlap-external", "--vlan", "30"])
+        .await;
+    assert!(!output.status.success());
+    assert!(
+        super::stderr(&output).contains("API key was refused"),
+        "{}",
+        super::stderr(&output)
+    );
+    assert!(!super::stderr(&output).contains(&invented));
+    let mut mcp = super::start_write_mcp(&f).await;
+    let result = mcp
+        .call(
+            "networks_update",
+            json!({"target":"overlap-external","vlan":30}),
+        )
+        .await;
+    assert_eq!(result["isError"], true);
+    assert!(
+        result["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("API key was refused")
+    );
+    assert!(!result.to_string().contains(&invented));
+    mcp.close().await;
+    assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
+    task.await.unwrap().unwrap();
+}

@@ -35,3 +35,6 @@ netman-service = { path = "../netman-service", features = ["testing"] }
 age = { version = "0.13", default-features = false, features = ["legacy", "plugin"] }
 wiremock.workspace = true
 rustix = { version = "1", features = ["pty", "termios"] }
+netman-unifi = { path = "../netman-unifi" }
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

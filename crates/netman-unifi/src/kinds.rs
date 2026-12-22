@@ -1,4 +1,4 @@
-use crate::client::failure;
+use crate::client::netman_error;
 use netman_core::{
     error::{Delivery, VendorError},
     model::{Kind, KindSchema, Resource, Settings},
@@ -121,7 +121,7 @@ fn field<'a>(value: &'a Settings, names: &[&str]) -> Option<&'a str> {
 }
 
 fn malformed(kind: Kind, field: &str) -> VendorError {
-    failure(
+    netman_error(
         Delivery::Unknown,
         format!(
             "malformed {} record: missing or invalid {field}",

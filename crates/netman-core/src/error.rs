@@ -13,6 +13,64 @@ pub enum Delivery {
 pub struct VendorError {
     pub message: String,
     pub delivery: Delivery,
+    origin: MessageOrigin,
+}
+
+#[derive(Debug)]
+enum MessageOrigin {
+    Controller,
+    Netman,
+    Mixed { prefix: String },
+}
+
+impl VendorError {
+    /// Controller text is the safe default when its provenance is unspecified.
+    #[must_use]
+    pub fn new(delivery: Delivery, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            delivery,
+            origin: MessageOrigin::Controller,
+        }
+    }
+
+    /// Construct an error from text generated entirely by netman.
+    #[must_use]
+    pub fn netman(delivery: Delivery, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            delivery,
+            origin: MessageOrigin::Netman,
+        }
+    }
+
+    /// Preserve the locally generated context when appending controller text.
+    pub fn append_controller_text(&mut self, text: &str) {
+        if matches!(self.origin, MessageOrigin::Netman) {
+            self.origin = MessageOrigin::Mixed {
+                prefix: self.message.clone(),
+            };
+        }
+        self.message.push_str(": ");
+        self.message.push_str(text);
+    }
+
+    pub(crate) fn withhold_controller_text(&mut self) {
+        self.message = match &self.origin {
+            MessageOrigin::Netman => return,
+            MessageOrigin::Mixed { prefix } => format!("{prefix}: controller message withheld"),
+            MessageOrigin::Controller => self
+                .message
+                .strip_prefix("HTTP ")
+                .and_then(|message| message.get(..3))
+                .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+                .map_or_else(
+                    || "controller message withheld".into(),
+                    |status| format!("HTTP {status}: controller message withheld"),
+                ),
+        };
+        self.origin = MessageOrigin::Netman;
+    }
 }
 
 #[derive(Debug, Error)]
@@ -148,10 +206,7 @@ mod tests {
                 1,
             ),
             (
-                Error::Vendor(VendorError {
-                    message: String::new(),
-                    delivery: Delivery::NotSent,
-                }),
+                Error::Vendor(VendorError::new(Delivery::NotSent, String::new())),
                 "vendor",
                 1,
             ),
@@ -258,10 +313,7 @@ mod tests {
             (Error::Storage("storage".into()), json!(null)),
             (Error::Locked("locked".into()), json!(null)),
             (
-                Error::Vendor(VendorError {
-                    message: "vendor".into(),
-                    delivery: Delivery::NotSent,
-                }),
+                Error::Vendor(VendorError::new(Delivery::NotSent, "vendor")),
                 json!(null),
             ),
         ] {

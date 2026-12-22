@@ -1,5 +1,5 @@
 use crate::{
-    client::{Client, failure},
+    client::{Client, netman_error},
     kinds,
 };
 use netman_core::{
@@ -140,7 +140,7 @@ pub fn check_protection(
     action: Action,
 ) -> std::result::Result<(), VendorError> {
     if !allowed_purpose(&current.settings) {
-        return Err(failure(
+        return Err(netman_error(
             Delivery::Rejected,
             "network purpose is not editable",
         ));
@@ -156,7 +156,7 @@ pub fn check_protection(
             .get(key)
             .is_some_and(|v| !v.is_null() && v != &json!(false))
         {
-            return Err(failure(
+            return Err(netman_error(
                 Delivery::Rejected,
                 format!("network is protected by {key}"),
             ));
@@ -170,7 +170,7 @@ fn id<'a>(settings: &'a Settings, key: &str) -> std::result::Result<&'a str, Ven
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| failure(Delivery::Rejected, format!("missing network {key}")))
+        .ok_or_else(|| netman_error(Delivery::Rejected, format!("missing network {key}")))
 }
 
 pub async fn create(
@@ -178,7 +178,7 @@ pub async fn create(
     settings: &Settings,
 ) -> std::result::Result<String, VendorError> {
     if !allowed_purpose(settings) {
-        return Err(failure(
+        return Err(netman_error(
             Delivery::Rejected,
             "network purpose is not editable",
         ));
@@ -196,12 +196,12 @@ pub async fn create(
         .await?;
     let created = data
         .first()
-        .ok_or_else(|| failure(Delivery::Unknown, "missing created network external_id"))?;
+        .ok_or_else(|| netman_error(Delivery::Unknown, "missing created network external_id"))?;
     if let Some(external_id) = nonempty_id(created, "external_id") {
         return Ok(external_id.to_owned());
     }
     let internal_id = nonempty_id(created, "_id").ok_or_else(|| {
-        failure(
+        netman_error(
             Delivery::Unknown,
             "missing created network external_id and _id",
         )
@@ -210,7 +210,7 @@ pub async fn create(
         .legacy(Method::GET, "rest/networkconf", None)
         .await
         .map_err(|_| {
-            failure(
+            netman_error(
                 Delivery::Unknown,
                 "could not read created network external_id",
             )
@@ -220,7 +220,7 @@ pub async fn create(
         .find(|network| nonempty_id(network, "_id") == Some(internal_id))
         .and_then(|network| nonempty_id(network, "external_id"))
         .map(str::to_owned)
-        .ok_or_else(|| failure(Delivery::Unknown, "created network external_id not found"))
+        .ok_or_else(|| netman_error(Delivery::Unknown, "created network external_id not found"))
 }
 
 fn nonempty_id<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
@@ -235,7 +235,7 @@ pub async fn update(
     check_protection(current, Action::Update)?;
     for key in patch.keys() {
         if matches(kinds::schema(Kind::Networks).read_only, key) || key == "purpose" {
-            return Err(failure(
+            return Err(netman_error(
                 Delivery::Rejected,
                 format!("read-only setting {key}"),
             ));

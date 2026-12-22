@@ -302,6 +302,8 @@ async fn status_warns_with_one_key() {
     let o = f.cli(&["status"]).await;
     assert!(o.status.success());
     assert!(stdout(&o).contains("only one enrolled key"));
+    assert!(!stdout(&o).contains("database missing"));
+    assert!(stdout(&o).contains("database has not been opened"));
 }
 #[test]
 fn help_covers_every_operation() {
@@ -1172,10 +1174,10 @@ async fn unknown_outcome_exits_5_with_change_id() {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        adapter.fail_next(netman_core::error::VendorError {
-            message: "lost reply".into(),
-            delivery: netman_core::error::Delivery::Unknown,
-        });
+        adapter.fail_next(netman_core::error::VendorError::new(
+            netman_core::error::Delivery::Unknown,
+            "lost reply",
+        ));
         release.notify_one();
     };
     let (o, ()) = tokio::join!(
@@ -1599,10 +1601,10 @@ async fn mcp_unknown_outcome_includes_advice() {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        adapter.fail_next(netman_core::error::VendorError {
-            message: "lost reply".into(),
-            delivery: netman_core::error::Delivery::Unknown,
-        });
+        adapter.fail_next(netman_core::error::VendorError::new(
+            netman_core::error::Delivery::Unknown,
+            "lost reply",
+        ));
         release.notify_one();
     };
     let (r, ()) = tokio::join!(
@@ -1872,4 +1874,135 @@ async fn failed_key_removal_during_change_returns_real_result() {
     );
     assert!(result.status.success(), "{}", stderr(&result));
     task.await.unwrap().unwrap();
+}
+
+async fn assert_read_errors(url: &str, expected: &str, forbidden: Option<&str>) {
+    use netman_core::config::ControllerConfig;
+    use serde_json::json;
+    let mut f = Fixture::new();
+    f.options.poll = Duration::from_millis(500);
+    let adapter = netman_unifi::UnifiAdapter::connect_with_timeout(
+        &ControllerConfig {
+            vendor: "unifi".into(),
+            url: url.parse().unwrap(),
+            site: "default".into(),
+            api_key_secret: "lab-key".into(),
+            ca_file: None,
+            tls_insecure: false,
+        },
+        ["invented", "key"].join("-").into(),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let task = tokio::spawn(netman_service::lifecycle::run_with_adapter(
+        listener(&f.socket()).unwrap(),
+        f.source.clone(),
+        f.options.clone(),
+        Arc::new(adapter),
+    ));
+    let mut mcp = start_write_mcp(&f).await;
+    for (verb, target) in [
+        ("show", "lab-net"),
+        ("show", "external-42"),
+        ("update", "external-42"),
+    ] {
+        let mut args = vec!["networks", verb, target];
+        let mut inputs = json!({"target":target});
+        if verb == "update" {
+            args.extend(["--vlan", "30"]);
+            inputs["vlan"] = json!(30);
+        }
+        let output = f.cli(&args).await;
+        assert!(!output.status.success());
+        let message = stderr(&output);
+        assert!(message.contains(expected), "{message}");
+        if let Some(forbidden) = forbidden {
+            assert!(!message.contains(forbidden));
+        }
+        let result = mcp.call(&format!("networks_{verb}"), inputs).await;
+        assert_eq!(result["isError"], true);
+        let message = result["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(message.contains(expected), "{message}");
+        if let Some(forbidden) = forbidden {
+            assert!(!result.to_string().contains(forbidden));
+        }
+    }
+    mcp.close().await;
+    assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn refused_key_message_survives_reads() {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    assert_read_errors(&mock.uri(), "API key was refused", None).await;
+}
+
+#[tokio::test]
+async fn timeout_message_survives_reads() {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+        .mount(&mock)
+        .await;
+    assert_read_errors(&mock.uri(), "request timed out", None).await;
+}
+
+#[tokio::test]
+async fn refused_connection_message_survives_reads() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    assert_read_errors(&url, "connection failed", None).await;
+}
+
+#[tokio::test]
+async fn untrusted_certificate_message_survives_reads() {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)] // Local certificate test uses classical TLS only.
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![generated.cert.der().clone()],
+        PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+    assert_read_errors(&url, "check ca_file and tls_insecure", None).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn controller_secret_message_is_withheld_on_reads() {
+    let mock = wiremock::MockServer::start().await;
+    let invented = ["official", "only", "fictional"].join("-");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"meta":{"rc":"error","msg":invented}})),
+        )
+        .mount(&mock)
+        .await;
+    assert_read_errors(&mock.uri(), "controller message withheld", Some(&invented)).await;
 }

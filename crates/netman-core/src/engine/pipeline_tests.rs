@@ -74,10 +74,7 @@ fn row(e: &Engine) -> Change {
     e.store.change(1).unwrap().unwrap()
 }
 fn failure(delivery: Delivery) -> VendorError {
-    VendorError {
-        delivery,
-        message: "invented failure".into(),
-    }
+    VendorError::new(delivery, "invented failure")
 }
 async fn change(e: &Engine, v: Value) -> Result<crate::pipeline::ChangeResult> {
     e.change(intent(v), &ChangeOptions::default(), origin())
@@ -460,10 +457,10 @@ async fn vendor_error_text_is_scrubbed() {
     f.before_write({
         let f = Arc::downgrade(&f);
         move || {
-            f.upgrade().unwrap().fail_next(VendorError {
-                delivery: Delivery::Rejected,
-                message: format!("rejected {secret}"),
-            });
+            f.upgrade().unwrap().fail_next(VendorError::new(
+                Delivery::Rejected,
+                format!("rejected {secret}"),
+            ));
         }
     });
     let err = change(&e, json!({"x_pass":secret})).await.unwrap_err();
@@ -593,10 +590,10 @@ async fn short_patch_secret_in_vendor_message_is_hidden() {
     f.before_write({
         let f = Arc::downgrade(&f);
         move || {
-            f.upgrade().unwrap().fail_next(VendorError {
-                message: format!("refused {short} value"),
-                delivery: Delivery::Rejected,
-            });
+            f.upgrade().unwrap().fail_next(VendorError::new(
+                Delivery::Rejected,
+                format!("refused {short} value"),
+            ));
         }
     });
     let err = change(&e, json!({"x_short":short})).await.unwrap_err();
@@ -1852,4 +1849,20 @@ async fn lost_create_matches_when_secret_is_unavailable() {
     let change = e.store.change(id).unwrap().unwrap();
     assert_eq!(change.finish.outcome, Outcome::Succeeded);
     assert!(change.matched_by_name);
+}
+
+#[test]
+fn netman_error_context_is_scrubbed_and_controller_text_is_withheld() {
+    let known = ["invented", "known"].join("-");
+    let hidden = ["invented", "unknown"].join("-");
+    let mut error = VendorError::netman(Delivery::Rejected, format!("API key was refused {known}"));
+    error.append_controller_text(&hidden);
+    let result = crate::pipeline::sanitized_error(error, std::slice::from_ref(&known), &[], true);
+    assert!(result.to_string().contains("API key was refused"));
+    assert!(result.to_string().contains("controller message withheld"));
+    assert!(!result.to_string().contains(&known));
+    assert!(!result.to_string().contains(&hidden));
+    let error = VendorError::new(Delivery::Rejected, format!("arbitrary {hidden}"));
+    let result = crate::pipeline::sanitized_error(error, &[], &[], true);
+    assert_eq!(result.to_string(), "controller message withheld");
 }
