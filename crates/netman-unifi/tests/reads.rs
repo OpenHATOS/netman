@@ -1,12 +1,16 @@
 use netman_core::{
     adapter::Adapter,
+    catalog::find,
     config::ControllerConfig,
+    engine::{ChangeOptions, Engine, Request},
     error::Delivery,
     model::{Kind, Resource},
     redact,
+    store::{DbKey, Interface, Origin, Scope, Store},
 };
 use netman_unifi::UnifiAdapter;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, query_param},
@@ -95,6 +99,78 @@ async fn every_request_carries_the_api_key() {
             .all(|r| r.headers.get("X-API-KEY").unwrap() == KEY)
     );
 }
+#[tokio::test]
+async fn get_matches_id_only() {
+    let s = MockServer::start().await;
+    legacy(
+        &s,
+        "rest/networkconf",
+        json!([{"_id":"n1","name":"lab","purpose":"corporate"}]),
+    )
+    .await;
+    let a = adapter(&s, "default");
+    assert!(a.get(Kind::Networks, "lab").await.unwrap().is_none());
+    assert_eq!(a.get(Kind::Networks, "n1").await.unwrap().unwrap().id, "n1");
+}
+
+#[tokio::test]
+async fn show_by_name_includes_official_details() {
+    let s = MockServer::start().await;
+    sites(&s).await;
+    legacy(
+        &s,
+        "rest/networkconf",
+        json!([{"external_id":"n1","name":"lab","purpose":"corporate"}]),
+    )
+    .await;
+    let detail = json!({"id":"n1","name":"lab","enabled":true});
+    response(
+        &s,
+        "integration/v1/sites/site-1/networks/n1",
+        detail.clone(),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("test.db"), &DbKey::from_bytes([9; 32])).unwrap();
+    let engine = Engine::new(
+        Scope {
+            controller: "test".into(),
+            site: "default".into(),
+        },
+        Arc::new(adapter(&s, "default")),
+        Arc::new(store),
+    );
+    let output = engine
+        .execute(
+            find("networks_show").unwrap(),
+            Request {
+                inputs: json!({"target":"lab"}).as_object().unwrap().clone(),
+                options: ChangeOptions::default(),
+                origin: Origin {
+                    interface: Interface::Cli,
+                    os_user: "tester".into(),
+                    pid: 1,
+                    client: None,
+                    actor: None,
+                    reason: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["id"], "n1");
+    assert_eq!(output["official"], detail);
+    // Name resolution must try ID, list candidates, and then read the ID.
+    let requests = s.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/proxy/network/api/s/default/rest/networkconf")
+            .count(),
+        3
+    );
+}
+
 #[tokio::test]
 async fn networks_exclude_wan_and_vpn() {
     let s = MockServer::start().await;
@@ -279,24 +355,18 @@ async fn volatile_patterns_preserve_settings() {
 }
 #[test]
 fn resource_debug_hides_values() {
+    let hidden = "example-value";
     let r = Resource {
         id: "test-id".into(),
         name: "test-name".into(),
         kind: Kind::Wifi,
-        settings: json!({"password":"invented-secret"})
-            .as_object()
-            .unwrap()
-            .clone(),
-        official: Some(
-            json!({"passphrase":"official-secret"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        ),
+        settings: json!({"password":hidden}).as_object().unwrap().clone(),
+        official: Some(json!({"passphrase":hidden}).as_object().unwrap().clone()),
     };
     let debug = format!("{r:?}");
     assert!(debug.contains("test-id") && debug.contains("test-name") && debug.contains("Wifi"));
-    assert!(!debug.contains("invented-secret") && !debug.contains("official-secret"));
+    assert!(!debug.contains(hidden));
+    assert!(!debug.contains("settings") && !debug.contains("official"));
 }
 #[tokio::test]
 async fn redirects_never_forward_key() {

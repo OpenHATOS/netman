@@ -73,19 +73,8 @@ impl Adapter for UnifiAdapter {
         kind: Kind,
         id: &str,
     ) -> std::result::Result<Option<Resource>, VendorError> {
-        let resources = self.list(kind).await?;
-        let mut r = if let Some(resource) = resources.iter().find(|r| r.id == id) {
-            resource.clone()
-        } else {
-            // The engine also accepts exact names as show targets.
-            let mut matches = resources.into_iter().filter(|r| r.name == id);
-            let Some(resource) = matches.next() else {
-                return Ok(None);
-            };
-            if matches.next().is_some() {
-                return Ok(None);
-            }
-            resource
+        let Some(mut r) = self.list(kind).await?.into_iter().find(|r| r.id == id) else {
+            return Ok(None);
         };
         if let Some(path) = kinds::official_detail(&r) {
             let detail = self.client.official(Method::GET, &path, None).await?;

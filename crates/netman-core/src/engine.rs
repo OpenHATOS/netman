@@ -66,7 +66,7 @@ impl Engine {
         {
             return Ok(resource);
         }
-        let mut candidates: Vec<_> = self
+        let candidates: Vec<_> = self
             .adapter
             .list(kind)
             .await
@@ -79,7 +79,12 @@ impl Engine {
                 "{} {target} not found",
                 kind.as_str()
             ))),
-            1 => Ok(candidates.remove(0)),
+            1 => self
+                .adapter
+                .get(kind, &candidates[0].id)
+                .await
+                .map_err(Error::Vendor)?
+                .ok_or_else(|| Error::NotFound(format!("{} {target} not found", kind.as_str()))),
             _ => Err(Error::Ambiguous {
                 name: target.into(),
                 matches: candidates.into_iter().map(|r| (r.id, r.name)).collect(),
@@ -277,6 +282,21 @@ mod tests {
             engine.resolve(Kind::Networks, "alpha").await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_by_name_reads_resource_by_id() {
+        let (mut engine, _dir) = engine(vec![]);
+        let mut expected = resource("a", "Alpha");
+        expected.official = Some(json!({"id":"a"}).as_object().unwrap().clone());
+        let fake = Arc::new(FakeAdapter::new(vec![expected.clone()]));
+        engine.adapter = fake.clone();
+
+        assert_eq!(
+            engine.resolve(Kind::Networks, "Alpha").await.unwrap(),
+            expected
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), ["get", "list", "get"]);
     }
 
     #[tokio::test]

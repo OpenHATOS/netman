@@ -1717,6 +1717,7 @@ dependencies = [
  "reqwest",
  "secrecy",
  "serde_json",
+ "tempfile",
  "tokio",
  "unifly-api",
  "wiremock",
