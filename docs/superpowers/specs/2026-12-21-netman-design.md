@@ -300,7 +300,7 @@ Run on 2026-12-22 on the same gateway, with one test network that was removed af
 
 ## Unverified
 
-- Ubiquiti's own documentation site could not be read. unifly 0.16.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.
+- Ubiquiti's own documentation site could not be read. unifly 0.17.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.
 - Whether an API key can write reservations, port forwards and port settings through the undocumented API on this version. Reading with a key is reported to work. Step 1 confirms versions and reads, and each kind's writes are confirmed by a live test before it ships. Port settings cannot be tested under the live test rules, so they need the owner's agreement to a test on a named port. An operation that does not work is left out and reported to the owner. No second login method is added without asking.
 - `unifly-api` 0.17.0 declares Rust 1.94 as its minimum. The owner chose a newer minimum for netman, Rust 1.100, with edition 2024. The live tests ran with `unifly-api` 0.16.0; the request, error and TLS code that netman uses is the same in 0.17.0.
 

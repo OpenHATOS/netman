@@ -386,12 +386,8 @@ impl Engine {
             .rev()
             .filter(|c| c.new.scope == self.scope)
         {
-            let old_enough = c
-                .created_at
-                .parse::<jiff::Timestamp>()
-                .ok()
-                .and_then(|t| Duration::try_from(jiff::Timestamp::now().duration_since(t)).ok())
-                .is_some_and(|age| age >= self.settle_delay);
+            let old_enough =
+                is_old_enough(&c.created_at, jiff::Timestamp::now(), self.settle_delay);
             let related = self.store.related_changes(&c.new)?;
             if related.iter().any(|later| {
                 later.id > c.id
@@ -1032,5 +1028,43 @@ impl Engine {
         result.side_effects = visible_changes(&side_effects, schema, &secrets);
         result.undoable = true;
         Ok(result)
+    }
+}
+
+/// Whether a change was recorded at least `delay` before `now`. An unreadable
+/// time, or one in the future, is never old enough.
+fn is_old_enough(created_at: &str, now: jiff::Timestamp, delay: Duration) -> bool {
+    created_at
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .and_then(|t| Duration::try_from(now.duration_since(t)).ok())
+        .is_some_and(|age| age >= delay)
+}
+
+#[cfg(test)]
+mod age_tests {
+    use super::*;
+
+    #[test]
+    fn change_age_reads_every_stored_precision() {
+        let now = "2026-12-22T12:00:10Z".parse().unwrap();
+        // chrono wrote 0, 3, 6 or 9 digits, depending on the value.
+        for time in [
+            "2026-12-22T12:00:00Z",
+            "2026-12-22T12:00:00.000Z",
+            "2026-12-22T11:59:59.123456Z",
+            "2026-12-22T11:59:59.123456789Z",
+        ] {
+            assert!(is_old_enough(time, now, Duration::from_secs(10)), "{time}");
+            assert!(!is_old_enough(time, now, Duration::from_secs(12)), "{time}");
+        }
+    }
+
+    #[test]
+    fn future_or_unreadable_change_is_not_old_enough() {
+        let now = "2026-12-22T12:00:10Z".parse().unwrap();
+        for time in ["2026-12-22T12:00:11Z", "not a time", ""] {
+            assert!(!is_old_enough(time, now, Duration::ZERO), "{time}");
+        }
     }
 }

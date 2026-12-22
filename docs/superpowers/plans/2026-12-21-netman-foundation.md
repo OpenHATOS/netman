@@ -6,7 +6,7 @@
 
 **Architecture:** `netman-core` holds the operation catalog, model, SQLite store and change pipeline, and knows nothing about UniFi. `netman-unifi` implements the core's `Adapter` trait on top of `unifly-api`. `netman-service` is a background process that unlocks the encrypted config with a YubiKey, owns the database, and runs operations through one `Engine`. The `netman` binary generates its CLI commands and MCP tools from the catalog and sends each call to the service over a Unix socket.
 
-**Tech Stack:** Rust edition 2024, tokio, clap 4, rmcp 3.16, rusqlite 0.44 (SQLCipher), age 0.13, age-plugin-yubikey 0.6, pcsc 2.9, unifly-api 0.16.0, reqwest 0.13, wiremock 0.6
+**Tech Stack:** Rust edition 2024, tokio, clap 4, rmcp 3.17, rusqlite 0.44 (SQLCipher), age 0.13, age-plugin-yubikey 0.6, pcsc 2.9, unifly-api 0.17.0, reqwest 0.13, wiremock 0.6
 
 **Spec:** `docs/superpowers/specs/2026-12-21-netman-design.md`
 
@@ -135,7 +135,7 @@ impl ControllerConfig { pub fn api_key(&self, env: &Env) -> Result<secrecy::Secr
 
 `exit_code`: Usage and Ambiguous 2, Conflict 4, OutcomeUnknown and Unsettled 5, Refused and Protected 6, everything else 1. `code` is the snake_case variant name, for JSON output.
 
-- [x] **Step 1: Create the workspace.** Crates and members as above, `publish = false`, version 0.1.0. The `netman` package builds a binary named `netman`. Shared versions in `[workspace.dependencies]`: `async-trait 0.1`, `chrono 0.4`, `clap 4.6` (`env`, `string`), `rmcp 3.16` (no defaults; `server`, `transport-io`), `rusqlite 0.44` (`bundled`), `secrecy 0.10`, `serde 1`, `serde_json 1`, `thiserror 2`, `tokio 1`, `toml 1.2`, `url 2` (`serde`), `uuid 1` (`v4`, `v7`); dev: `assert_cmd 2.2`, `tempfile 3`, `wiremock 0.6`. Run `cargo build --workspace`; expected: success.
+- [x] **Step 1: Create the workspace.** Crates and members as above, `publish = false`, version 0.1.0. The `netman` package builds a binary named `netman`. Shared versions in `[workspace.dependencies]`: `async-trait 0.1`, `jiff 1.1`, `clap 4.6` (`env`, `string`), `rmcp 3.17` (no defaults; `server`, `transport-io`), `rusqlite 0.44` (`bundled`), `secrecy 0.10`, `serde 1`, `serde_json 1`, `thiserror 2`, `tokio 1`, `toml 1.2`, `url 2` (`serde`), `uuid 1` (`v4`, `v7`); dev: `tempfile 3`, `wiremock 0.6`. Run `cargo build --workspace`; expected: success.
 
 - [x] **Step 2: Write failing tests**
 
@@ -695,7 +695,7 @@ fn help_covers_every_operation() { /* each OPS cli_path parses with --help */ }
 - Consumes: `OPS`, `client::call`
 - Produces: `pub async fn serve(socket: PathBuf, controller: Option<String>) -> anyhow::Result<()>` over stdio. It holds no secrets and keeps running while netman is locked
 
-Use rmcp 3.16 with a manual `ServerHandler` with `list_tools`, `call_tool` and `get_info`.
+Use rmcp 3.17 with a manual `ServerHandler` with `list_tools`, `call_tool` and `get_info`.
 
 - [x] **Step 1: Write failing tests** that start `netman mcp` and exchange JSON-RPC lines
 
