@@ -8,8 +8,8 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{self, IsTerminal, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, IsTerminal, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -104,6 +104,43 @@ async fn run_editor(program: &str, args: &[String], file: &Path) -> Result<()> {
     Err(Error::Config("editor interrupted".into()).into())
 }
 
+async fn retry_prompt(mut tty: File) -> Result<bool> {
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| local_error())?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| local_error())?;
+    let mut hangup = signal(SignalKind::hangup()).map_err(|_| local_error())?;
+    write!(tty, "Edit again? [y/N] ").map_err(|_| local_error())?;
+    let mut answer = Vec::new();
+    let read = async {
+        loop {
+            let mut bytes = [0; 256];
+            match tty.read(&mut bytes) {
+                Ok(count) => {
+                    answer.extend_from_slice(&bytes[..count]);
+                    if count == 0 || answer.contains(&b'\n') {
+                        return Ok::<_, io::Error>(
+                            String::from_utf8_lossy(&answer)
+                                .trim()
+                                .eq_ignore_ascii_case("y"),
+                        );
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = interrupt.recv() => Err(Error::Config("editor interrupted".into()).into()),
+        _ = terminate.recv() => Err(Error::Config("editor interrupted".into()).into()),
+        _ = hangup.recv() => Err(Error::Config("editor interrupted".into()).into()),
+        result = read => Ok(result.map_err(|_| local_error())?),
+    }
+}
+
 pub async fn edit(
     socket: &Path,
     mut req: WireRequest,
@@ -136,17 +173,17 @@ pub async fn edit(
                     && error.details["config_rejected"] == true
                     && io::stdin().is_terminal() =>
             {
-                let Ok(mut tty) = fs::OpenOptions::new().write(true).open("/dev/tty") else {
+                let Ok(tty) = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+                    .open("/dev/tty")
+                else {
                     return Err(error);
                 };
                 crate::output::error(&error, json_output);
                 error.reported = true;
-                let _ = write!(tty, "Edit again? [y/N] ");
-                let mut answer = String::new();
-                io::stdin()
-                    .read_line(&mut answer)
-                    .map_err(|_| local_error())?;
-                if !answer.trim().eq_ignore_ascii_case("y") {
+                if !retry_prompt(tty).await? {
                     return Err(error);
                 }
             }

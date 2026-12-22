@@ -901,6 +901,7 @@ async fn run_pty(
     edit: bool,
     prompt: &'static str,
     input: String,
+    signal: Option<rustix::process::Signal>,
 ) -> (std::process::ExitStatus, String, bool) {
     use rustix::{
         fs::{OFlags, fcntl_setfl},
@@ -962,7 +963,13 @@ async fn run_pty(
                         .local_modes
                         .contains(LocalModes::ECHO))
             {
-                writeln!(master, "{input}").unwrap();
+                if let Some(signal) = signal {
+                    let pid =
+                        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+                    rustix::process::kill_process(pid, signal).unwrap();
+                } else {
+                    writeln!(master, "{input}").unwrap();
+                }
                 sent = true;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -996,7 +1003,7 @@ async fn secret_terminal_prompt_does_not_echo() {
     let f = Fixture::new();
     let _task = f.start();
     let value = ["invented", "terminal", "value"].join("-");
-    let (status, transcript, sent) = run_pty(&f, false, "Secret:", value.clone()).await;
+    let (status, transcript, sent) = run_pty(&f, false, "Secret:", value.clone(), None).await;
     assert!(status.success() && sent);
     assert!(!transcript.contains(&value));
     let o = f.cli(&["secret", "list"]).await;
@@ -1040,7 +1047,7 @@ async fn interactive_json_edit_only_retries_rejected_config() {
         }
     });
     for (code, exit, rejected) in cases {
-        let (status, transcript, sent) = run_pty(&f, true, "Edit again?", "n".into()).await;
+        let (status, transcript, sent) = run_pty(&f, true, "Edit again?", "n".into(), None).await;
         assert_eq!(status.code(), Some(i32::from(exit)));
         assert_eq!(sent, rejected);
         assert_eq!(transcript.matches("fixture edit error").count(), 1);
@@ -2005,4 +2012,67 @@ async fn controller_secret_message_is_withheld_on_reads() {
         .mount(&mock)
         .await;
     assert_read_errors(&mock.uri(), "controller message withheld", Some(&invented)).await;
+}
+
+#[tokio::test]
+async fn edit_retry_prompt_cleans_up_on_signals() {
+    use rustix::process::Signal;
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let f = Fixture::new();
+        let listener = listener(&f.socket()).unwrap();
+        let worker = tokio::spawn(async move {
+            for reply in [
+                WireResponse::Ok(serde_json::json!(CONFIG)),
+                WireResponse::Err {
+                    code: "config".into(),
+                    exit_code: 1,
+                    message: "fixture rejected".into(),
+                    details: serde_json::json!({"config_rejected":true}),
+                },
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut String::new()).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let (status, _, sent) = run_pty(&f, true, "Edit again?", String::new(), Some(signal)).await;
+        assert!(sent && !status.success());
+        let runtime = f.dir.path().join("netman");
+        assert!(std::fs::read_dir(runtime).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("netman-edit-")
+        }));
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closed_stderr_still_prints_change_result() {
+    use std::process::Stdio;
+    let (f, adapter, _task) = write_fixture();
+    adapter.drop_on_update(&["upnp"]);
+    adapter.set_guard(netman_core::adapter::GuardFinding::Risky(vec![
+        "test warning".into(),
+    ]));
+    let mut child = f
+        .cmd()
+        .args(["networks", "update", "Guest", "--vlan", "30", "--force"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(stdout(&output).contains("chg_0001"));
 }

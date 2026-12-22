@@ -152,6 +152,13 @@ fn field_change(change: &Value) -> String {
     )
 }
 
+fn diagnostic(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
 fn change_text(value: &Value) -> io::Result<String> {
     let status = value["status"].as_str().unwrap_or_default();
     let changes = value["changes"].as_array().map_or(&[][..], Vec::as_slice);
@@ -201,12 +208,12 @@ fn change_text(value: &Value) -> io::Result<String> {
     let mut stderr = io::stderr().lock();
     if let Some(warnings) = value["warnings"].as_array() {
         for warning in warnings {
-            writeln!(stderr, "warning: {}", cell(warning))?;
+            diagnostic(writeln!(stderr, "warning: {}", cell(warning)))?;
         }
     }
     if let Some(effects) = value["side_effects"].as_array() {
         for effect in effects {
-            writeln!(stderr, "side effect: {}", field_change(effect))?;
+            diagnostic(writeln!(stderr, "side effect: {}", field_change(effect)))?;
         }
     }
     Ok(lines.join("\n"))

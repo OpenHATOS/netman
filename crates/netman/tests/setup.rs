@@ -290,7 +290,7 @@ fn unit_files_are_exact() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         fs::read_to_string(log).unwrap(),
-        "--user daemon-reload\n--user enable --now netman.socket\n"
+        "--user is-enabled --quiet netman.socket\n--user is-active --quiet netman.socket\n--user daemon-reload\n--user enable --now netman.socket\n"
     );
     let units = f.dir.path().join("systemd/user");
     assert_eq!(
@@ -310,7 +310,7 @@ fn unit_files_are_exact() {
         fs::read_to_string(units.join("netman.service")).unwrap(),
         format!(
             "[Unit]\nDescription=Netman service\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=\"{}\" service run --config-dir \"{}\" --db \"{}\"\nEnvironment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"\nLimitCORE=0\nNoNewPrivileges=yes\n",
-            exec(&exe),
+            escaped(&exe),
             exec(&config),
             exec(&db),
             escaped(&plugin)
@@ -651,4 +651,56 @@ fn existing_vault_installs_only_missing_units() {
         fs::read_to_string(config.join("config.toml.age")).unwrap(),
         "existing vault"
     );
+}
+
+#[test]
+fn setup_rollback_preserves_prior_socket_state() {
+    for (enabled, active, changed) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let f = Fixture::new();
+        successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+        let log = f.dir.path().join("systemctl.log");
+        let marker = f.dir.path().join("started");
+        f.stub("systemctl", &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SYSTEMCTL_LOG\"\ncase \"$2\" in\nis-enabled) [ -f \"$MARKER\" ] && exit 0; exit {} ;;\nis-active) [ -f \"$MARKER\" ] && exit 0; exit {} ;;\nenable) {}; exit 1 ;;\nesac\n", i32::from(!enabled), if active {0} else {3}, if changed { "printf started > \"$MARKER\"" } else { ":" }));
+        let output = init_args(&mut f.cmd())
+            .env("SYSTEMCTL_LOG", &log)
+            .env("MARKER", marker)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(log.contains("disable"), changed && !enabled, "{log}");
+        assert_eq!(
+            log.contains("stop netman.socket netman.service"),
+            changed && !active,
+            "{log}"
+        );
+        if changed && !active {
+            assert!(
+                log.find("stop netman.socket netman.service").unwrap()
+                    < log.rfind("daemon-reload").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn setup_keeps_files_when_rollback_cannot_determine_socket_state() {
+    let f = Fixture::new();
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    let marker = f.dir.path().join("attempted");
+    f.stub("systemctl", "#!/bin/sh\ncase \"$2\" in\nis-enabled) exit 1 ;;\nis-active) if [ -f \"$MARKER\" ]; then printf 'bus unavailable\\n' >&2; exit 1; fi; exit 3 ;;\nenable) printf attempted > \"$MARKER\"; exit 1 ;;\nesac\n");
+    let output = init_args(&mut f.cmd())
+        .env("MARKER", marker)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("bus unavailable"));
+    assert!(f.dir.path().join("netman/config.toml.age").exists());
+    assert!(f.dir.path().join("systemd/user/netman.socket").exists());
 }

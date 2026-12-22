@@ -93,8 +93,13 @@ fn directory_specs<'a>(
 struct Created {
     files: Vec<(PathBuf, fs::File)>,
     directories: Vec<(PathBuf, fs::File)>,
-    enable_attempted: bool,
+    prior_socket: Option<SocketState>,
     unit_attempted: bool,
+}
+
+struct SocketState {
+    enabled: bool,
+    active: bool,
 }
 
 impl Created {
@@ -157,10 +162,20 @@ impl Created {
     }
 
     fn rollback(self, error: &mut crate::client::Failure) {
-        if self.enable_attempted
-            && let Err(failure) = systemctl(&["disable", "--now", "netman.socket"])
-        {
-            write!(error.message, "; {}", failure.message).expect("writing to String");
+        if let Some(prior) = self.prior_socket {
+            let rollback = (|| -> Result<()> {
+                if !prior.active && socket_state("is-active")? {
+                    systemctl(&["stop", "netman.socket", "netman.service"])?;
+                }
+                if !prior.enabled && socket_state("is-enabled")? {
+                    systemctl(&["disable", "netman.socket"])?;
+                }
+                Ok(())
+            })();
+            if let Err(failure) = rollback {
+                write!(error.message, "; {}", failure.message).expect("writing to String");
+                return;
+            }
         }
         for (path, file) in self.files.into_iter().rev() {
             if remove_owned(&path, &file, false).is_err() {
@@ -300,7 +315,7 @@ fn service_unit(
     let path = quote(Path::new(&format!(
         "PATH={plugin}:/usr/local/bin:/usr/bin:/bin"
     )))?;
-    let mut command = format!("{} service run", quote(binary)?.replace('$', "$$"));
+    let mut command = format!("{} service run", quote(binary)?);
     let home = env.get("HOME").unwrap_or_default();
     let default_env = Env::from_pairs(&[("HOME", &home)]);
     let config = vault.config.parent().expect("vault parent");
@@ -423,28 +438,54 @@ fn refuse_existing(paths: &[&Path], required: &[&Path]) -> Result<()> {
     .into())
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
-    let output = Command::new("systemctl")
+fn systemctl_output(args: &[&str]) -> Result<std::process::Output> {
+    Ok(Command::new("systemctl")
         .arg("--user")
         .args(args)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|_| Error::Storage("cannot run systemctl --user".into()))?;
+        .map_err(|_| Error::Storage("cannot run systemctl --user".into()))?)
+}
+
+fn systemctl_failure(args: &[&str], output: &std::process::Output) -> Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason: String = crate::output::clean(stderr.lines().next().unwrap_or_default())
+        .chars()
+        .take(240)
+        .collect();
+    Error::Storage(format!(
+        "systemctl --user {} failed: {reason}",
+        args.join(" ")
+    ))
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    let output = systemctl_output(args)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason: String = crate::output::clean(stderr.lines().next().unwrap_or_default())
-            .chars()
-            .take(240)
-            .collect();
-        return Err(Error::Storage(format!(
-            "systemctl --user {} failed: {reason}",
-            args.join(" ")
-        ))
-        .into());
+        return Err(systemctl_failure(args, &output).into());
     }
     Ok(())
+}
+
+fn socket_state(query: &str) -> Result<bool> {
+    let args = [query, "--quiet", "netman.socket"];
+    let output = systemctl_output(&args)?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let missing = stderr.contains("No such file or directory");
+    let inactive = match query {
+        "is-enabled" => matches!(output.status.code(), Some(1 | 4)),
+        _ => matches!(output.status.code(), Some(3 | 4)),
+    };
+    if inactive && (stderr.trim().is_empty() || missing) {
+        return Ok(false);
+    }
+    Err(systemctl_failure(&args, &output).into())
 }
 
 fn initial_config(matches: &ArgMatches, signals: &InitSignals) -> Result<String> {
@@ -485,6 +526,10 @@ fn install_systemd(
     units_only: bool,
 ) -> Result<()> {
     signals.boundary()?;
+    let prior = SocketState {
+        enabled: socket_state("is-enabled")?,
+        active: socket_state("is-active")?,
+    };
     if !units_only || !units.socket.try_exists().map_err(storage)? {
         created.unit(units.socket, SOCKET_UNIT)?;
     }
@@ -495,7 +540,7 @@ fn install_systemd(
     signals.boundary()?;
     systemctl(&["daemon-reload"])?;
     signals.boundary()?;
-    created.enable_attempted = true;
+    created.prior_socket = Some(prior);
     systemctl(&["enable", "--now", "netman.socket"])?;
     signals.boundary()
 }
