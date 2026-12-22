@@ -168,6 +168,12 @@ impl Adapter for UnifiAdapter {
             Err(unsupported())
         }
     }
+    fn validate_update(&self, current: &Resource, patch: &Settings) -> Result<()> {
+        if current.kind == Kind::Networks {
+            networks::validate_update(current, patch)?;
+        }
+        Ok(())
+    }
     async fn guard(&self, planned: &Planned<'_>) -> std::result::Result<GuardFinding, VendorError> {
         if planned.kind != Kind::Networks {
             return Ok(GuardFinding::PathUnknown("not supported yet".into()));

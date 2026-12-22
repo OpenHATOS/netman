@@ -39,6 +39,36 @@ fn default_site() -> String {
 fn valid_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
 }
+impl ControllerConfig {
+    /// Require encrypted transport for remote API credentials.
+    /// # Errors
+    /// Returns an error if the controller URL cannot safely carry credentials.
+    pub fn validate_url(&self) -> Result<()> {
+        if !self.url.username().is_empty() || self.url.password().is_some() {
+            return Err(Error::Config(
+                "controller URL must not contain credentials; use api_key_secret".into(),
+            ));
+        }
+        if !valid_url(&self.url) {
+            return Err(Error::Config(
+                "controller URL must be HTTP or HTTPS with a host".into(),
+            ));
+        }
+        let loopback = match self.url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        if self.url.scheme() != "https" && !loopback {
+            return Err(Error::Config(
+                "controller URL must use HTTPS to protect the API key outside loopback".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     /// Parse and validate configuration.
     /// # Errors
@@ -99,16 +129,7 @@ impl Config {
             Error::Config(format!("invalid configuration at {location}"))
         })?;
         for controller in c.controllers.values() {
-            if !controller.url.username().is_empty() || controller.url.password().is_some() {
-                return Err(Error::Config(
-                    "controller URL must not contain credentials; use api_key_secret".into(),
-                ));
-            }
-            if !valid_url(&controller.url) {
-                return Err(Error::Config(
-                    "controller URL must be HTTP or HTTPS with a host".into(),
-                ));
-            }
+            controller.validate_url()?;
             if controller.ca_file.is_some() && controller.tls_insecure {
                 return Err(Error::Config(
                     "ca_file and tls_insecure cannot both be set".into(),
@@ -186,6 +207,26 @@ endpoint = "https://telemetry.example.invalid/api/default"
 stream = "netman"
 auth_header_secret = "otlp-auth"
 "#;
+    #[test]
+    fn controller_http_is_only_for_loopback() {
+        for host in ["127.0.0.1", "127.9.8.7", "[::1]", "localhost"] {
+            assert!(
+                Config::parse(
+                    &SAMPLE.replace("https://example.invalid", &format!("http://{host}"))
+                )
+                .is_ok()
+            );
+        }
+        for host in ["example.invalid", "192.0.2.1", "localhost.example.invalid"] {
+            let error = Config::parse(
+                &SAMPLE.replace("https://example.invalid", &format!("http://{host}")),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("URL"));
+            assert!(error.to_string().contains("HTTPS"));
+        }
+    }
+
     #[test]
     fn validation_and_defaults() {
         let no_site = SAMPLE.replace("site = \"default\"\n", "");

@@ -918,3 +918,99 @@ async fn unresolved_external_id_remains_unknown_in_pipeline() {
         1
     );
 }
+
+#[test]
+fn connect_rejects_nonloopback_http() {
+    let cfg = ControllerConfig {
+        vendor: "unifi".into(),
+        url: "http://example.invalid".parse().unwrap(),
+        site: "default".into(),
+        api_key_secret: "reference".into(),
+        ca_file: None,
+        tls_insecure: false,
+    };
+    assert!(
+        matches!(UnifiAdapter::connect(&cfg, "invented-value".into()), Err(Error::Config(message)) if message.contains("HTTPS"))
+    );
+}
+
+#[tokio::test]
+async fn combined_dhcp_rules_apply_before_dry_run_and_send() {
+    let s = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&s, &dir);
+    site_mock(&s).await;
+    let mut r = current();
+    r.settings.extend(settings(
+        json!({"ip_subnet":"192.0.2.1/24","dhcpd_start":"192.0.2.20","dhcpd_stop":"192.0.2.50"}),
+    ));
+    Mock::given(method("GET"))
+        .and(path(LEGACY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"meta":{"rc":"ok"},"data":[r.settings]})),
+        )
+        .mount(&s)
+        .await;
+    for patch in [
+        json!({"target":"external-42","dhcp_start":"192.0.2.60"}),
+        json!({"target":"external-42","dhcp_stop":"192.0.2.10"}),
+        json!({"target":"external-42","subnet":"198.51.100.1/24"}),
+        json!({"target":"external-42","dhcp_stop":"198.51.100.10"}),
+    ] {
+        for dry in [true, false] {
+            let error = engine
+                .execute(
+                    find("networks_update").unwrap(),
+                    request(patch.clone(), true, dry),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("dhcp"), "{error}");
+        }
+    }
+    assert!(
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+}
+
+#[tokio::test]
+async fn combined_dhcp_rules_skip_untouched_and_missing_values() {
+    let server = MockServer::start().await;
+    let adapter = adapter(&server);
+    let mut current = current();
+    current.settings.extend(settings(
+        json!({"ip_subnet":"192.0.2.1/24","dhcpd_start":"192.0.2.60","dhcpd_stop":"192.0.2.20"}),
+    ));
+    let change = settings(json!({"vlan":30}));
+    adapter.validate_update(&current, &change).unwrap();
+    write(
+        &server,
+        "PUT",
+        &format!("{LEGACY}/internal-42"),
+        json!(change),
+        ok(),
+    )
+    .await;
+    adapter.update(&current, &change).await.unwrap();
+
+    // A subnet-only edit does not check the ordering of two old DHCP endpoints.
+    adapter
+        .validate_update(&current, &settings(json!({"ip_subnet":"192.0.2.1/25"})))
+        .unwrap();
+    let start = settings(json!({"dhcpd_start":"192.0.2.50"}));
+    assert!(adapter.validate_update(&current, &start).is_err());
+    for value in [None, Some(json!("")), Some(Value::Null)] {
+        current.settings.remove("dhcpd_stop");
+        if let Some(value) = value {
+            current.settings.insert("dhcpd_stop".into(), value);
+        }
+        adapter.validate_update(&current, &start).unwrap();
+    }
+    current.settings.remove("ip_subnet");
+    adapter.validate_update(&current, &start).unwrap();
+}

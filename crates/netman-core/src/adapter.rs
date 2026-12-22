@@ -21,6 +21,12 @@ pub trait Adapter: Send + Sync {
         verb: Verb,
         inputs: &Settings,
     ) -> error::Result<Settings>;
+    /// Validate requested settings against the current resource before preview or write.
+    /// # Errors
+    /// Returns an error if the combined settings violate a rule touched by the patch.
+    fn validate_update(&self, _current: &Resource, _patch: &Settings) -> error::Result<()> {
+        Ok(())
+    }
     async fn info(&self) -> Result<ControllerInfo, VendorError>;
     async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError>;
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError>;

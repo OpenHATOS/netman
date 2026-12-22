@@ -19,7 +19,7 @@ netman secret set home-api-key
 netman config check
 ```
 
-Enter the UniFi API key at the secret prompt. Keep TLS verification enabled and use `netman config edit` to configure a controller CA if needed. `init` installs user systemd socket and service units. If you use a custom `XDG_CONFIG_HOME`, systemd may not look there for units. You can use `init --no-systemd` and run `netman service run` yourself.
+Enter the UniFi API key at the secret prompt. Controller URLs must use HTTPS except for loopback addresses. Keep TLS verification enabled and use `netman config edit` to configure a controller CA if needed. `init` installs user systemd socket and service units. If you use a custom `XDG_CONFIG_HOME`, systemd may not look there for units. You can use `init --no-systemd` and run `netman service run` yourself.
 
 ### Keys and backups
 

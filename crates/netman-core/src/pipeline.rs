@@ -828,6 +828,11 @@ impl Engine {
             forced: o.force,
             undoes: i.undoes,
         };
+        if c.action == Action::Update
+            && let Some(current) = &c.before
+        {
+            self.adapter.validate_update(current, &c.requested)?;
+        }
         let send_patch = sent_patch(&c);
         let guard = self
             .adapter

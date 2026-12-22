@@ -135,6 +135,7 @@ fn array(value: &Value) -> std::result::Result<Vec<Value>, VendorError> {
 
 impl Client {
     pub fn connect(cfg: &ControllerConfig, key: SecretString, timeout: Duration) -> Result<Self> {
+        cfg.validate_url()?;
         let mut header = HeaderValue::from_str(key.expose_secret())
             .map_err(|_| Error::Config("invalid API key header value".into()))?;
         header.set_sensitive(true);

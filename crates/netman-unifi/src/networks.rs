@@ -128,6 +128,33 @@ fn validate(patch: &Settings) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_update(current: &Resource, patch: &Settings) -> Result<()> {
+    validate(patch)?;
+    for fields in [
+        ["dhcpd_start", "dhcpd_stop"],
+        ["ip_subnet", "dhcpd_start"],
+        ["ip_subnet", "dhcpd_stop"],
+    ] {
+        if !fields.iter().any(|key| patch.contains_key(*key)) {
+            continue;
+        }
+        let combined: Settings = fields
+            .into_iter()
+            .filter_map(|key| {
+                let value = patch.get(key).or_else(|| current.settings.get(key))?;
+                if value.is_null() || value.as_str() == Some("") {
+                    return None;
+                }
+                Some((key.to_owned(), value.clone()))
+            })
+            .collect();
+        if combined.len() == fields.len() {
+            validate(&combined)?;
+        }
+    }
+    Ok(())
+}
+
 fn allowed_purpose(settings: &Settings) -> bool {
     matches!(
         settings.get("purpose").and_then(Value::as_str),
@@ -233,6 +260,8 @@ pub async fn update(
     patch: &Settings,
 ) -> std::result::Result<(), VendorError> {
     check_protection(current, Action::Update)?;
+    validate_update(current, patch)
+        .map_err(|error| netman_error(Delivery::NotSent, error.to_string()))?;
     for key in patch.keys() {
         if matches(kinds::schema(Kind::Networks).read_only, key) || key == "purpose" {
             return Err(netman_error(
