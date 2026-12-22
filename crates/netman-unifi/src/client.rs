@@ -1,0 +1,432 @@
+use netman_core::{
+    config::ControllerConfig,
+    error::{Delivery, Error, Result, VendorError},
+};
+use reqwest::{
+    Method,
+    header::{HeaderMap, HeaderValue},
+};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
+use std::{error::Error as StdError, time::Duration};
+use tokio::sync::OnceCell;
+use unifly_api::{
+    ControllerPlatform, SessionClient, TlsMode, TransportConfig, session::SessionAuth,
+};
+
+pub struct Client {
+    session: SessionClient,
+    site: String,
+    site_id: OnceCell<String>,
+    key: SecretString,
+}
+
+pub fn failure(delivery: Delivery, message: impl Into<String>) -> VendorError {
+    VendorError {
+        delivery,
+        message: message.into(),
+    }
+}
+
+pub fn unsupported() -> VendorError {
+    failure(Delivery::Rejected, "not supported yet")
+}
+
+fn tls_error() -> VendorError {
+    failure(
+        Delivery::NotSent,
+        "TLS certificate verification failed; check ca_file and tls_insecure",
+    )
+}
+
+fn certificate_error(error: &dyn StdError) -> bool {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("certificate")
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+fn transport_error(
+    error: &dyn StdError,
+    timeout: bool,
+    connect: bool,
+    status: Option<u16>,
+) -> VendorError {
+    if certificate_error(error) {
+        tls_error()
+    } else if timeout {
+        failure(Delivery::Unknown, "request timed out")
+    } else if connect {
+        failure(Delivery::NotSent, "connection failed")
+    } else if let Some(status) = status {
+        status_error(status)
+    } else {
+        failure(Delivery::Unknown, "controller request failed")
+    }
+}
+
+fn status_error(status: u16) -> VendorError {
+    if status == 401 || status == 403 {
+        return failure(
+            Delivery::Rejected,
+            format!("HTTP {status}: API key was refused"),
+        );
+    }
+    failure(
+        if (400..500).contains(&status) {
+            Delivery::Rejected
+        } else {
+            Delivery::Unknown
+        },
+        format!("HTTP {status}"),
+    )
+}
+
+fn map_error(error: &unifly_api::Error) -> VendorError {
+    use unifly_api::Error as ApiError;
+    match error {
+        ApiError::Tls(_) => tls_error(),
+        ApiError::Transport(e) => transport_error(
+            e,
+            e.is_timeout(),
+            e.is_connect(),
+            e.status().map(|s| s.as_u16()),
+        ),
+        ApiError::Timeout { .. } => failure(Delivery::Unknown, "request timed out"),
+        ApiError::InvalidApiKey | ApiError::Authentication { .. } | ApiError::SessionExpired => {
+            status_error(401)
+        }
+        ApiError::Integration { status, .. } => status_error(*status),
+        ApiError::SessionApi { message } => message
+            .strip_prefix("HTTP ")
+            .or_else(|| message.strip_prefix("UniFi OS error "))
+            .and_then(|s| s.get(..3))
+            .and_then(|s| s.parse().ok())
+            .map_or_else(
+                || failure(Delivery::Rejected, "controller rejected request"),
+                status_error,
+            ),
+        _ => failure(Delivery::Unknown, "controller request failed"),
+    }
+}
+
+fn array(value: &Value) -> std::result::Result<Vec<Value>, VendorError> {
+    value["data"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| failure(Delivery::Unknown, "invalid controller data"))
+}
+
+impl Client {
+    pub fn connect(cfg: &ControllerConfig, key: SecretString) -> Result<Self> {
+        let mut header = HeaderValue::from_str(key.expose_secret())
+            .map_err(|_| Error::Config("invalid API key header value".into()))?;
+        header.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert("X-API-KEY", header);
+        let config = TransportConfig {
+            tls: if cfg.tls_insecure {
+                TlsMode::DangerAcceptInvalid
+            } else if let Some(path) = &cfg.ca_file {
+                TlsMode::CustomCa(path.clone())
+            } else {
+                TlsMode::System
+            },
+            timeout: Duration::from_secs(30),
+            cookie_jar: None,
+        };
+        // unifly's builder cannot set a redirect policy. reqwest's default
+        // redirect policy forwards custom headers, including X-API-KEY.
+        unifly_api::transport::ensure_crypto_provider();
+        let mut builder = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .user_agent("unifly/0.1.0")
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none());
+        match config.tls {
+            TlsMode::System => {}
+            TlsMode::DangerAcceptInvalid => builder = builder.danger_accept_invalid_certs(true),
+            TlsMode::CustomCa(path) => {
+                let pem = std::fs::read(path).map_err(|_| Error::Vendor(tls_error()))?;
+                let cert =
+                    reqwest::Certificate::from_pem(&pem).map_err(|_| Error::Vendor(tls_error()))?;
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder.build().map_err(|_| Error::Vendor(tls_error()))?;
+        Ok(Self {
+            session: SessionClient::with_client(
+                http,
+                cfg.url.clone(),
+                cfg.site.clone(),
+                ControllerPlatform::UnifiOs,
+                SessionAuth::ApiKey,
+            ),
+            site: cfg.site.clone(),
+            site_id: OnceCell::new(),
+            key,
+        })
+    }
+
+    fn safe_message(&self, message: &str, body: Option<&Value>) -> Option<String> {
+        let key = self.key.expose_secret();
+        if (!key.is_empty() && message.contains(key))
+            || [
+                "x-api-key",
+                "authorization:",
+                "cookie:",
+                "content-type:",
+                "set-cookie:",
+            ]
+            .iter()
+            .any(|header| message.to_ascii_lowercase().contains(header))
+            || message.contains(['{', '}', '\r', '\n'])
+            || body.is_some_and(|b| contains_body_value(message, b))
+        {
+            None
+        } else {
+            Some(message.to_owned())
+        }
+    }
+
+    async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        official: bool,
+    ) -> std::result::Result<Value, VendorError> {
+        let result = match method {
+            Method::GET => self.session.raw_get(path).await,
+            Method::POST => {
+                self.session
+                    .raw_post(path, body.unwrap_or(&Value::Null))
+                    .await
+            }
+            Method::PUT => {
+                self.session
+                    .raw_put(path, body.unwrap_or(&Value::Null))
+                    .await
+            }
+            Method::DELETE => self.session.raw_delete(path).await.map(|()| Value::Null),
+            _ => return Err(unsupported()),
+        };
+        result.map_err(|error| {
+            let mut mapped = map_error(&error);
+            if let unifly_api::Error::SessionApi { message } = &error
+                && let Some((_, raw)) = message
+                    .strip_prefix("HTTP ")
+                    .and_then(|s| s.split_once(": "))
+                && let Ok(value) = serde_json::from_str::<Value>(raw)
+                && let Some(message) = if official {
+                    value["message"].as_str()
+                } else {
+                    value["meta"]["msg"].as_str()
+                }
+                && let Some(message) = self.safe_message(message, body)
+            {
+                mapped.message.push_str(": ");
+                mapped.message.push_str(&message);
+            }
+            mapped
+        })
+    }
+
+    pub async fn legacy(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::result::Result<Vec<Value>, VendorError> {
+        let value = self
+            .raw(method, &format!("api/s/{}/{path}", self.site), body, false)
+            .await?;
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        if value["meta"]["rc"] != "ok" {
+            let message = value["meta"]["msg"]
+                .as_str()
+                .and_then(|msg| self.safe_message(msg, body))
+                .unwrap_or_else(|| "controller rejected request".into());
+            return Err(failure(Delivery::Rejected, message));
+        }
+        array(&value)
+    }
+
+    pub async fn site_id(&self) -> std::result::Result<&str, VendorError> {
+        self.site_id
+            .get_or_try_init(|| async {
+                let sites = self.pages("integration/v1/sites").await?;
+                sites
+                    .iter()
+                    .find(|v| v["internalReference"] == self.site)
+                    .and_then(|v| v["id"].as_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        let names = sites
+                            .iter()
+                            .filter_map(|v| v["internalReference"].as_str())
+                            .filter_map(|s| self.safe_message(s, None))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let site = self.safe_message(&self.site, None).unwrap_or_default();
+                        failure(
+                            Delivery::Rejected,
+                            format!("unknown site {site}; available sites: {names}"),
+                        )
+                    })
+            })
+            .await
+            .map(String::as_str)
+    }
+
+    pub async fn info(&self) -> std::result::Result<Value, VendorError> {
+        self.raw(Method::GET, "integration/v1/info", None, true)
+            .await
+    }
+
+    pub async fn official(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::result::Result<Value, VendorError> {
+        let site = self.site_id().await?;
+        self.raw(
+            method,
+            &format!("integration/v1/sites/{site}/{path}"),
+            body,
+            true,
+        )
+        .await
+    }
+
+    pub async fn official_all(&self, path: &str) -> std::result::Result<Vec<Value>, VendorError> {
+        let site = self.site_id().await?;
+        self.pages(&format!("integration/v1/sites/{site}/{path}"))
+            .await
+    }
+
+    async fn pages(&self, path: &str) -> std::result::Result<Vec<Value>, VendorError> {
+        let mut items = Vec::new();
+        loop {
+            let offset = items.len();
+            let page = self
+                .raw(
+                    Method::GET,
+                    &format!("{path}?offset={offset}&limit=200"),
+                    None,
+                    true,
+                )
+                .await?;
+            let data = array(&page)?;
+            let empty = data.is_empty();
+            items.extend(data);
+            let total = page["totalCount"]
+                .as_u64()
+                .ok_or_else(|| failure(Delivery::Unknown, "invalid controller page count"))?;
+            if items.len() as u64 >= total {
+                return Ok(items);
+            }
+            if empty {
+                return Err(failure(Delivery::Unknown, "incomplete controller page"));
+            }
+        }
+    }
+}
+
+fn contains_body_value(message: &str, body: &Value) -> bool {
+    match body {
+        Value::String(s) => !s.is_empty() && message.contains(s),
+        Value::Array(items) => items.iter().any(|v| contains_body_value(message, v)),
+        Value::Object(fields) => fields.values().any(|v| contains_body_value(message, v)),
+        _ => serde_json::from_str::<Value>(message).is_ok_and(|value| &value == body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[test]
+    fn self_signed_certificate_error_names_the_settings() {
+        let error = map_error(&unifly_api::Error::Tls(
+            "invented certificate detail".into(),
+        ));
+        assert_eq!(error.delivery, Delivery::NotSent);
+        assert!(error.message.contains("ca_file") && error.message.contains("tls_insecure"));
+        assert!(!error.message.contains("invented certificate detail"));
+        let source = std::io::Error::other("certificate rejected");
+        let transport = std::io::Error::other(source);
+        let error = transport_error(&transport, false, true, None);
+        assert_eq!(error.delivery, Delivery::NotSent);
+        assert!(error.message.contains("ca_file") && error.message.contains("tls_insecure"));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_unknown() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&s)
+            .await;
+        unifly_api::transport::ensure_crypto_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(10))
+            .build()
+            .unwrap();
+        let error = http.get(s.uri()).send().await.unwrap_err();
+        assert_eq!(
+            map_error(&unifly_api::Error::Transport(error)).delivery,
+            Delivery::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_errors_do_not_echo_request_or_response() {
+        let s = MockServer::start().await;
+        let cfg = ControllerConfig {
+            vendor: "unifi".into(),
+            url: s.uri().parse().unwrap(),
+            site: "default".into(),
+            api_key_secret: "ref".into(),
+            ca_file: None,
+            tls_insecure: false,
+        };
+        let client = Client::connect(&cfg, "invented-key".into()).unwrap();
+        let body = json!({"password":"invented-password"});
+        for (message, expected) in [
+            ("invalid input", true),
+            ("invented-password", false),
+            ("invented-key", false),
+            ("X-API-KEY: value", false),
+        ] {
+            s.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_json(json!({"message":message,"extra":"raw-response"})),
+                )
+                .mount(&s)
+                .await;
+            let error = client
+                .raw(Method::POST, "integration/v1/test", Some(&body), true)
+                .await
+                .unwrap_err();
+            assert_eq!(error.delivery, Delivery::Rejected);
+            assert_eq!(error.message.contains(message), expected);
+            assert!(!error.message.contains("raw-response"));
+        }
+    }
+}

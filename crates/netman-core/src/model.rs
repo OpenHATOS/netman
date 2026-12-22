@@ -59,13 +59,22 @@ impl FromStr for Kind {
             .ok_or_else(|| format!("unknown resource kind: {s}"))
     }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Resource {
     pub kind: Kind,
     pub id: String,
     pub name: String,
     pub settings: Settings,
     pub official: Option<Settings>,
+}
+impl std::fmt::Debug for Resource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resource")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 pub struct KindSchema {
     pub read_only: &'static [&'static str],

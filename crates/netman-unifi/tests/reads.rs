@@ -1,0 +1,322 @@
+use netman_core::{
+    adapter::Adapter,
+    config::ControllerConfig,
+    error::Delivery,
+    model::{Kind, Resource},
+    redact,
+};
+use netman_unifi::UnifiAdapter;
+use serde_json::{Value, json};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header, method, path, query_param},
+};
+
+const KEY: &str = "invented-api-key";
+fn adapter(server: &MockServer, site: &str) -> UnifiAdapter {
+    adapter_at(&server.uri(), site)
+}
+fn adapter_at(uri: &str, site: &str) -> UnifiAdapter {
+    UnifiAdapter::connect(
+        &ControllerConfig {
+            vendor: "unifi".into(),
+            url: uri.parse().unwrap(),
+            site: site.into(),
+            api_key_secret: "test-reference".into(),
+            ca_file: None,
+            tls_insecure: false,
+        },
+        KEY.into(),
+    )
+    .unwrap()
+}
+async fn response(server: &MockServer, endpoint: &str, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/proxy/network/{endpoint}")))
+        .and(header("X-API-KEY", KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+async fn legacy(server: &MockServer, endpoint: &str, data: Value) {
+    response(
+        server,
+        &format!("api/s/default/{endpoint}"),
+        json!({"meta":{"rc":"ok"},"data":data}),
+    )
+    .await;
+}
+async fn sites(server: &MockServer) {
+    response(
+        server,
+        "integration/v1/sites",
+        json!({"data":[{"id":"site-1","internalReference":"default"}],"totalCount":1}),
+    )
+    .await;
+}
+#[tokio::test]
+async fn every_request_carries_the_api_key() {
+    let server = MockServer::start().await;
+    let a = adapter(&server, "default");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    sites(&server).await;
+    response(
+        &server,
+        "integration/v1/info",
+        json!({"applicationVersion":"11.1"}),
+    )
+    .await;
+    legacy(
+        &server,
+        "rest/networkconf",
+        json!([{"name":"lab","external_id":"n1","purpose":"corporate"}]),
+    )
+    .await;
+    response(
+        &server,
+        "integration/v1/sites/site-1/networks/n1",
+        json!({"id":"n1","name":"lab"}),
+    )
+    .await;
+    assert_eq!(a.info().await.unwrap().version, "11.1");
+    assert!(
+        a.get(Kind::Networks, "n1")
+            .await
+            .unwrap()
+            .unwrap()
+            .official
+            .is_some()
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.headers.get("X-API-KEY").unwrap() == KEY)
+    );
+}
+#[tokio::test]
+async fn networks_exclude_wan_and_vpn() {
+    let s = MockServer::start().await;
+    let data: Vec<_> = ["wan", "corporate", "guest", "vlan-only", "remote-user-vpn"]
+        .iter()
+        .map(|p| json!({"_id":p,"name":p,"purpose":p}))
+        .collect();
+    legacy(&s, "rest/networkconf", json!(data)).await;
+    let resources = adapter(&s, "default").list(Kind::Networks).await.unwrap();
+    assert_eq!(
+        resources.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["corporate", "guest", "vlan-only"]
+    );
+}
+#[tokio::test]
+async fn network_keeps_fields_unifly_does_not_model() {
+    let s = MockServer::start().await;
+    legacy(&s,"rest/networkconf",json!([{"_id":"n","name":"lab","purpose":"corporate","upnp_lan_enabled":true,"future_field":{"value":7}}])).await;
+    let r = adapter(&s, "default")
+        .list(Kind::Networks)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.settings["upnp_lan_enabled"], true);
+    assert_eq!(r.settings["future_field"], json!({"value":7}));
+}
+#[tokio::test]
+async fn official_lists_follow_pages() {
+    let s = MockServer::start().await;
+    sites(&s).await;
+    for (offset, count) in [(0, 200), (200, 1)] {
+        let data: Vec<_> = (offset..offset + count)
+            .map(|n| json!({"id":n.to_string(),"domain":format!("host{n}.invalid")}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-1/dns/policies",
+            ))
+            .and(query_param("offset", offset.to_string()))
+            .and(query_param("limit", "200"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data":data,"totalCount":201})),
+            )
+            .expect(1)
+            .mount(&s)
+            .await;
+    }
+    let r = adapter(&s, "default").list(Kind::Dns).await.unwrap();
+    assert_eq!(r.len(), 201);
+    assert_eq!(r[200].id, "200");
+}
+#[tokio::test]
+async fn unknown_site_lists_available_sites() {
+    let s = MockServer::start().await;
+    sites(&s).await;
+    let e = adapter(&s, "missing").list(Kind::Dns).await.unwrap_err();
+    assert!(e.message.contains("missing") && e.message.contains("default"));
+}
+#[tokio::test]
+async fn legacy_rc_error_is_rejected() {
+    let s = MockServer::start().await;
+    response(
+        &s,
+        "api/s/default/stat/device",
+        json!({"meta":{"rc":"error","msg":"api.err.Invalid"},"data":[{"secret":"raw-body"}]}),
+    )
+    .await;
+    let e = adapter(&s, "default")
+        .list(Kind::Devices)
+        .await
+        .unwrap_err();
+    assert_eq!(e.delivery, Delivery::Rejected);
+    assert!(e.message.contains("api.err.Invalid"));
+    assert!(!e.message.contains("raw-body"));
+}
+#[tokio::test]
+async fn bad_key_error_never_contains_the_key() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_string(format!("X-API-KEY: {KEY} raw-body")),
+        )
+        .mount(&s)
+        .await;
+    let e = adapter(&s, "default")
+        .list(Kind::Devices)
+        .await
+        .unwrap_err();
+    assert!(e.message.to_lowercase().contains("api key") && e.message.contains("refused"));
+    assert!(
+        !e.message.contains(KEY)
+            && !e.message.contains("raw-body")
+            && !e.message.contains("X-API-KEY")
+    );
+}
+#[tokio::test]
+async fn errors_map_to_delivery() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    for (status, delivery) in [(400, Delivery::Rejected), (502, Delivery::Unknown)] {
+        s.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("raw-body"))
+            .mount(&s)
+            .await;
+        let e = a.list(Kind::Devices).await.unwrap_err();
+        assert_eq!(e.delivery, delivery);
+        assert!(!e.message.contains("raw-body"));
+    }
+    // Dropping a wiremock server returns it to its pool. An unused local
+    // listener address guarantees a fresh connection attempt instead.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let refused = adapter_at(&uri, "default");
+    assert_eq!(
+        refused.list(Kind::Devices).await.unwrap_err().delivery,
+        Delivery::NotSent
+    );
+}
+#[tokio::test]
+async fn ports_join_overrides() {
+    let s = MockServer::start().await;
+    legacy(&s,"stat/device",json!([{"mac":"02:00:00:00:00:01","name":"lab-switch","port_table":[{"port_idx":1,"speed":1000},{"port_idx":2}],"port_overrides":[{"port_idx":1,"name":"uplink"}]}])).await;
+    let r = adapter(&s, "default").list(Kind::Ports).await.unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].id, "02:00:00:00:00:01:1");
+    assert_eq!(r[0].name, "lab-switch port 1");
+    assert_eq!(
+        r[0].settings["override"],
+        json!({"port_idx":1,"name":"uplink"})
+    );
+    assert!(!r[1].settings.contains_key("override"));
+}
+#[tokio::test]
+async fn wireless_and_vpn_keys_are_secret() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    let fields = [
+        "x_passphrase",
+        "x_wireguard_private_key",
+        "passphrase",
+        "password",
+        "presharedKey",
+        "privateKey",
+        "sae_psk",
+        "psk",
+        "private_preshared_keys",
+        "preshared_key",
+        "private_key",
+        "presharedKeys",
+        "personalWifiPassword",
+        "radius_secret",
+        "shared_secret",
+        "api_key",
+        "totp_token",
+    ];
+    let inner: serde_json::Map<_, _> = fields
+        .iter()
+        .map(|k| ((*k).into(), json!("invented-secret")))
+        .collect();
+    let input = json!({"nested":[[inner]]});
+    for &kind in Kind::ALL {
+        let output = redact::settings(input.as_object().unwrap(), a.schema(kind));
+        for key in fields {
+            assert_eq!(output["nested"][0][0][key], redact::REDACTED);
+        }
+    }
+}
+#[tokio::test]
+async fn volatile_patterns_preserve_settings() {
+    let s = MockServer::start().await;
+    let a = adapter(&s, "default");
+    let input = json!({"nested":[{"rx_bytes":1,"tx_bytes":2,"uptime":3,"signal":4,"last_seen":5,"rx_rate":6,"tx_rate":7,"rate_limit":8,"speed":1000,"tx_power":9,"dhcp_lease":10,"network_id":"n"}]});
+    for kind in [Kind::Devices, Kind::Ports, Kind::Clients] {
+        let output = redact::without_volatile(input.as_object().unwrap(), a.schema(kind));
+        assert_eq!(
+            output["nested"][0],
+            json!({"rate_limit":8,"speed":1000,"tx_power":9,"dhcp_lease":10,"network_id":"n"})
+        );
+    }
+}
+#[test]
+fn resource_debug_hides_values() {
+    let r = Resource {
+        id: "test-id".into(),
+        name: "test-name".into(),
+        kind: Kind::Wifi,
+        settings: json!({"password":"invented-secret"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        official: Some(
+            json!({"passphrase":"official-secret"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+    };
+    let debug = format!("{r:?}");
+    assert!(debug.contains("test-id") && debug.contains("test-name") && debug.contains("Wifi"));
+    assert!(!debug.contains("invented-secret") && !debug.contains("official-secret"));
+}
+#[tokio::test]
+async fn redirects_never_forward_key() {
+    let s = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!(
+                "{}/redirect",
+                target.uri().replace("127.0.0.1", "localhost")
+            ),
+        ))
+        .mount(&s)
+        .await;
+    let error = adapter(&s, "default")
+        .list(Kind::Devices)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("302"));
+    assert_eq!(s.received_requests().await.unwrap().len(), 1);
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
