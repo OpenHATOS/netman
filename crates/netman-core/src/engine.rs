@@ -107,6 +107,11 @@ impl ChangeDrain {
         tokio::time::timeout(limit, self.lock.lock()).await.is_ok()
     }
 
+    /// Whether an owned change task is still running.
+    pub fn has_running_tasks(&self) -> bool {
+        self.gate().tasks.iter().any(|task| !task.is_finished())
+    }
+
     /// Cancel all remaining change tasks after the drain deadline.
     pub fn abort_tasks(&self) {
         for task in &self.gate().tasks {

@@ -235,6 +235,8 @@ impl State {
     pub(crate) fn clear(&self) {
         // The lifecycle only calls this after all blocking workers and
         // connection tasks have ended.
+        #[cfg(test)]
+        assert!(self.settling.lock().unwrap().is_empty());
         drop(self.session.lock().unwrap().take());
         self.drain_engines.lock().unwrap().clear();
         self.secrets.lock().unwrap().clear();
@@ -479,6 +481,7 @@ impl State {
         {
             let mut engines = self.drain_engines.lock().unwrap();
             self.check()?;
+            engines.retain(|drain| Arc::strong_count(drain) > 1 || drain.has_running_tasks());
             engines.push(engine.drain_handle());
         }
         session.engines.insert(name.into(), engine.clone());
