@@ -33,9 +33,7 @@ struct Server {
     actor: Option<String>,
 }
 
-fn clean(text: &str) -> String {
-    crate::output::clean(text).chars().take(256).collect()
-}
+use netman_core::text::clean_origin as clean;
 
 fn tool(op: &Operation) -> Tool {
     let read = op.class == OpClass::Read;

@@ -43,6 +43,10 @@ pub enum Error {
     },
     #[error("change was sent but its result could not be stored: {change_id}")]
     ResultNotStored { change_id: String },
+    #[error("Earlier change {change_id}: its outcome is not known yet.")]
+    Unsettled { change_id: String },
+    #[error("{reason}")]
+    Protected { reason: String },
     #[error("refused: {reasons:?}")]
     Refused { reasons: Vec<String> },
     #[error("lock timeout: {controller}")]
@@ -65,10 +69,13 @@ impl Error {
                 change_id,
                 warnings,
             } if !warnings.is_empty() => json!({"change_id":change_id,"warnings":warnings}),
-            Self::OutcomeUnknown { change_id, .. } | Self::ResultNotStored { change_id } => {
+            Self::OutcomeUnknown { change_id, .. }
+            | Self::ResultNotStored { change_id }
+            | Self::Unsettled { change_id } => {
                 json!({"change_id":change_id})
             }
             Self::Refused { reasons } => json!({"reasons":reasons}),
+            Self::Protected { reason } => json!({"reason":reason}),
             Self::Unsupported { vendor, operation } => {
                 json!({"vendor":vendor,"operation":operation})
             }
@@ -82,8 +89,10 @@ impl Error {
         match self {
             Self::Usage(_) | Self::Ambiguous { .. } => 2,
             Self::Conflict { .. } => 4,
-            Self::OutcomeUnknown { .. } | Self::ResultNotStored { .. } => 5,
-            Self::Refused { .. } => 6,
+            Self::OutcomeUnknown { .. } | Self::ResultNotStored { .. } | Self::Unsettled { .. } => {
+                5
+            }
+            Self::Refused { .. } | Self::Protected { .. } => 6,
             Self::Locked(_) => 7,
             _ => 1,
         }
@@ -100,6 +109,8 @@ impl Error {
             Self::Conflict { .. } => "conflict",
             Self::OutcomeUnknown { .. } | Self::ResultNotStored { .. } => "outcome_unknown",
             Self::Refused { .. } => "refused",
+            Self::Unsettled { .. } => "unsettled",
+            Self::Protected { .. } => "protected",
             Self::LockTimeout { .. } => "lock_timeout",
             Self::Storage(_) => "storage",
             Self::Locked(_) => "locked",
@@ -155,6 +166,20 @@ mod tests {
             ),
             (Error::Refused { reasons: vec![] }, "refused", 6),
             (
+                Error::Unsettled {
+                    change_id: String::new(),
+                },
+                "unsettled",
+                5,
+            ),
+            (
+                Error::Protected {
+                    reason: String::new(),
+                },
+                "protected",
+                6,
+            ),
+            (
                 Error::LockTimeout {
                     controller: String::new(),
                 },
@@ -191,6 +216,18 @@ mod tests {
                     warnings: vec![],
                 },
                 json!({"change_id":"c1"}),
+            ),
+            (
+                Error::Unsettled {
+                    change_id: "c1".into(),
+                },
+                json!({"change_id":"c1"}),
+            ),
+            (
+                Error::Protected {
+                    reason: "reason".into(),
+                },
+                json!({"reason":"reason"}),
             ),
             (
                 Error::Refused {

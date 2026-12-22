@@ -156,8 +156,9 @@ impl Adapter for UnifiAdapter {
         }
         if planned.action != netman_core::store::Action::Create
             && let Some(current) = planned.current
+            && let Err(error) = networks::check_protection(current, planned.action)
         {
-            networks::check_protection(current, planned.action)?;
+            return Ok(GuardFinding::Protected(error.message));
         }
         Ok(guard::check(&self.client, &self.controller, self.local_ip, planned).await)
     }

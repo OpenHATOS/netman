@@ -525,13 +525,11 @@ impl Engine {
                     }) || ((i.action == Action::Create || old.new.action == Action::Create)
                         && name == Some(old.new.name.as_str()));
                 if same_target {
-                    let reason = format!("Earlier change {} is unsettled", format_id(old.id));
+                    let change_id = format_id(old.id);
                     if !o.force {
-                        return Err(Error::Refused {
-                            reasons: vec![reason],
-                        });
+                        return Err(Error::Unsettled { change_id });
                     }
-                    warnings.push(reason);
+                    warnings.push(format!("Earlier change {change_id} is unsettled"));
                 }
             }
         }
@@ -702,7 +700,10 @@ impl Engine {
             })
             .await
             .map_err(|e| sanitized_error(e, &secrets, &short))?;
-        if c.action == Action::Update && send_patch.is_empty() {
+        if c.action == Action::Update
+            && send_patch.is_empty()
+            && !matches!(guard, GuardFinding::Protected(_))
+        {
             if let Some(id) = &c.vendor_id
                 && let Some(expected) = self.store.expected(&self.scope, c.kind, id)?
                 && expected
@@ -727,6 +728,11 @@ impl Engine {
         }
         match guard {
             GuardFinding::Safe => {}
+            GuardFinding::Protected(reason) => {
+                return Err(Error::Protected {
+                    reason: vendor_message(reason, &secrets, &short),
+                });
+            }
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
                     .into_iter()

@@ -9,6 +9,7 @@ use netman_core::{
     protocol::{Admin, Body, PROTOCOL_VERSION, WireOrigin, WireRequest},
     redact::SECRET_KEYS,
     store::Interface,
+    text::clean_origin,
 };
 use serde_json::{Value, json};
 use std::{
@@ -74,7 +75,10 @@ fn operation(op: &Operation) -> Command {
     if op.class == OpClass::Config {
         command = command
             .arg(flag("dry-run").help("Preview changes without sending them"))
-            .arg(flag("force").help("Accept connection guard risks"))
+            .arg(
+                flag("force")
+                    .help("Accept connection guard risks or override an unsettled earlier change"),
+            )
             .arg(arg("reason").help("Record the reason for this change"));
     }
     if op.verb == Verb::Undo {
@@ -326,8 +330,12 @@ pub async fn run(root: &ArgMatches) -> Result<Value> {
     let origin = WireOrigin {
         interface: Interface::Cli,
         client: None,
-        actor: string(root, "actor"),
-        reason: m.try_get_one::<String>("reason").ok().flatten().cloned(),
+        actor: string(root, "actor").as_deref().map(clean_origin),
+        reason: m
+            .try_get_one::<String>("reason")
+            .ok()
+            .flatten()
+            .map(|reason| clean_origin(reason)),
     };
     let mut req = WireRequest {
         version: PROTOCOL_VERSION,

@@ -48,3 +48,9 @@ pub fn clean(text: &str) -> String {
     }
     result
 }
+
+/// Clean and bound human-supplied change attribution.
+#[must_use]
+pub fn clean_origin(text: &str) -> String {
+    clean(text).chars().take(256).collect()
+}

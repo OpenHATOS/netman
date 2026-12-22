@@ -51,5 +51,6 @@ pub struct Planned<'a> {
 pub enum GuardFinding {
     Safe,
     Risky(Vec<String>),
+    Protected(String),
     PathUnknown(String),
 }

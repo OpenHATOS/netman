@@ -9,7 +9,7 @@ use netman_core::{
     engine::{ChangeDrain, Engine, Request},
     error::{Error, Result},
     protocol::{Admin, Body, MAX_MESSAGE, PROTOCOL_VERSION, WireRequest, WireResponse},
-    store::{Origin, Scope, Store},
+    store::{Interface, Origin, Scope, Store},
 };
 use netman_unifi::UnifiAdapter;
 use secrecy::{ExposeSecret, SecretString};
@@ -35,37 +35,53 @@ pub(crate) fn locked() -> Error {
 }
 
 pub(crate) fn reply(result: Result<Value>) -> WireResponse {
+    reply_for(result, Interface::Cli)
+}
+
+fn reply_for(result: Result<Value>, interface: Interface) -> WireResponse {
     match result {
         Ok(value) => WireResponse::Ok(value),
         Err(error) => {
             let mut details = error.details();
             let mut message = error.to_string();
-            match &error {
+            let force = match interface {
+                Interface::Cli => "--force",
+                Interface::Mcp => "the force argument",
+            };
+            let show = |change_id: &str| match interface {
+                Interface::Cli => format!("netman changes show {change_id}"),
+                Interface::Mcp => format!("changes_show with target {change_id}"),
+            };
+            let advice = match &error {
                 Error::Refused { reasons } => {
-                    message = format!(
-                        "Refused: {}. Repeating with --force bypasses this safety check and risks disrupting the network or losing access to the controller.",
-                        reasons.join("; ")
-                    );
-                    details["advice"] = json!(
-                        "--force bypasses this safety check and risks disrupting the network or losing access to the controller."
-                    );
+                    message = format!("Refused: {}.", reasons.join("; "));
+                    Some(format!(
+                        "Repeating with {force} bypasses this safety check and risks disrupting the network or losing access to the controller."
+                    ))
                 }
                 Error::OutcomeUnknown { change_id, .. } | Error::ResultNotStored { change_id } => {
-                    let advice = format!(
-                        "Do not repeat the change. Run netman changes show {change_id} to check its outcome."
-                    );
-                    message.push(' ');
-                    message.push_str(&advice);
-                    details["advice"] = json!(advice);
+                    Some(format!(
+                        "Do not repeat the change. Use {} to check its outcome.",
+                        show(change_id)
+                    ))
                 }
-                Error::Vendor(error)
-                    if error.message.starts_with("network is protected")
-                        || error.message == "network purpose is not editable" =>
-                {
-                    message.push_str("; --force does not help.");
-                    details = json!({"advice":"--force does not help."});
+                Error::Unsettled { change_id } => Some(format!(
+                    "Wait about 10 seconds, check the earlier change with {}, then decide.",
+                    show(change_id)
+                )),
+                Error::Protected { .. } => Some(match interface {
+                    Interface::Cli => "--force does not help.".into(),
+                    Interface::Mcp => "The force argument does not help.".into(),
+                }),
+                _ => None,
+            };
+            if let Some(advice) = advice {
+                if !message.ends_with('.') {
+                    message.push('.');
                 }
-                _ => {}
+                message.push(' ');
+                message.push_str(&advice);
+                details["advice"] = json!(advice);
             }
             WireResponse::Err {
                 code: error.code().into(),
@@ -790,9 +806,10 @@ pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
                 if let Body::Admin(Admin::SecretSet { value, .. }) = &req.body {
                     secrets.push(SecretString::from(value.as_str()));
                 }
+                let interface = origin.interface;
                 let result = dispatch(state.clone(), req, origin, &mut secrets).await;
                 secrets.extend(state.secrets());
-                let mut response = reply(result);
+                let mut response = reply_for(result, interface);
                 redact_response(&mut response, &secrets);
                 let closing = *state.closing.borrow();
                 if closing && active.is_some() {

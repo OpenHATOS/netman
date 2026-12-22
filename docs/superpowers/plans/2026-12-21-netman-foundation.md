@@ -35,7 +35,7 @@ Until plan 2, changes are recorded in SQLite only. Expected state is recorded fr
 - YubiKey slots use PIN policy `never` and touch policy `never`. netman never creates or overwrites a slot. Several keys can be enrolled everywhere a key is handled.
 - Test keys and fake key presence are compiled only under `cfg(test)` or feature `testing`, which no release build enables.
 - In code, `Engine` runs catalog operations and "service" means the background process.
-- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift, 4 conflict, 5 outcome unknown, 6 refused by the connection guard, 7 locked.
+- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift, 4 conflict, 5 outcome unknown or earlier change unsettled, 6 refused by the connection guard or protected network, 7 locked.
 - Data on stdout, messages on stderr. No interactive prompts except in `init` and the editor of `config edit`.
 - A change is never sent before its `pending` record is saved, and is never resent.
 - Live writes touch only items named `netman-test-*`, on the owner's own console. Never in CI. Real responses are never committed; fixtures use invented names, MACs and addresses.
@@ -133,7 +133,7 @@ impl Config { pub fn parse(text: &str) -> Result<Self>; pub fn load(p: &Path) ->
 impl ControllerConfig { pub fn api_key(&self, env: &Env) -> Result<secrecy::SecretString> }
 ```
 
-`exit_code`: Usage and Ambiguous 2, Conflict 4, OutcomeUnknown 5, Refused 6, everything else 1. `code` is the snake_case variant name, for JSON output.
+`exit_code`: Usage and Ambiguous 2, Conflict 4, OutcomeUnknown and Unsettled 5, Refused and Protected 6, everything else 1. `code` is the snake_case variant name, for JSON output.
 
 - [x] **Step 1: Create the workspace.** Crates and members as above, `publish = false`, version 0.1.0. The `netman` package builds a binary named `netman`. Shared versions in `[workspace.dependencies]`: `async-trait 0.1`, `chrono 0.4`, `clap 4.6` (`env`, `string`), `rmcp 3.16` (no defaults; `server`, `transport-io`), `rusqlite 0.44` (`bundled`), `secrecy 0.10`, `serde 1`, `serde_json 1`, `thiserror 2`, `tokio 1`, `toml 1.2`, `url 2` (`serde`), `uuid 1` (`v4`, `v7`); dev: `assert_cmd 2.2`, `tempfile 3`, `wiremock 0.6`. Run `cargo build --workspace`; expected: success.
 

@@ -482,7 +482,9 @@ async fn every_service_error_code_is_preserved() {
         ("vendor", 1),
         ("conflict", 4),
         ("outcome_unknown", 5),
+        ("unsettled", 5),
         ("refused", 6),
+        ("protected", 6),
         ("lock_timeout", 1),
         ("storage", 1),
         ("locked", 7),
@@ -1061,7 +1063,10 @@ fn write_fixture() -> (
         model::{Kind, Resource},
         testing::FakeAdapter,
     };
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    // These tests exercise writes, not key removal. Use the production poll
+    // interval so parallel test scheduling does not trip the presence deadline.
+    f.options.poll = Duration::from_millis(500);
     let adapter = Arc::new(FakeAdapter::new(vec![Resource {
         kind: Kind::Networks,
         id: "guest".into(),
@@ -1181,6 +1186,35 @@ async fn unknown_outcome_exits_5_with_change_id() {
     assert!(stderr(&o).contains("chg_0001"));
     assert!(stderr(&o).contains("Do not repeat"));
     assert!(stderr(&o).contains("netman changes show chg_0001"));
+    let o = f
+        .cli(&["--json", "networks", "update", "Guest", "--vlan", "40"])
+        .await;
+    assert_eq!(o.status.code(), Some(5));
+    let error: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "unsettled");
+    assert_eq!(error["error"]["details"]["change_id"], "chg_0001");
+    let advice = error["error"]["details"]["advice"].as_str().unwrap();
+    assert!(advice.contains("10 seconds"));
+    assert!(advice.contains("netman changes show chg_0001"));
+    assert!(!error.to_string().contains("--force"));
+    let o = f
+        .cli(&["networks", "update", "Guest", "--vlan", "40"])
+        .await;
+    assert_eq!(o.status.code(), Some(5));
+    assert!(stderr(&o).contains("outcome is not known yet"));
+    assert!(stderr(&o).contains("10 seconds"));
+    assert!(stderr(&o).contains("netman changes show chg_0001"));
+    assert!(!stderr(&o).contains("--force"));
+    assert_eq!(
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "update")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1258,18 +1292,21 @@ async fn undo_works_end_to_end() {
 async fn changes_show_has_who_and_values() {
     let (f, _, _task) = write_fixture();
     let mut cmd = tokio::process::Command::from(f.cmd());
-    cmd.env("NETMAN_ACTOR", "test actor")
-        .args([
-            "networks",
-            "update",
-            "Guest",
-            "--set",
-            "vlan=30",
-            "--reason",
-            "test reason",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.env(
+        "NETMAN_ACTOR",
+        format!("test actor\n\u{202e}{}", "x".repeat(400)),
+    )
+    .args([
+        "networks",
+        "update",
+        "Guest",
+        "--set",
+        "vlan=30",
+        "--reason",
+        &format!("test reason\n\u{200b}{}", "x".repeat(400)),
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
     let child = cmd.spawn().unwrap();
     let pid = child.id().unwrap();
     assert!(child.wait_with_output().await.unwrap().status.success());
@@ -1283,8 +1320,14 @@ async fn changes_show_has_who_and_values() {
         .unwrap();
     assert!(user.status.success());
     assert_eq!(v["new"]["origin"]["os_user"], stdout(&user).trim());
-    assert_eq!(v["new"]["origin"]["actor"], "test actor");
-    assert_eq!(v["new"]["origin"]["reason"], "test reason");
+    assert_eq!(
+        v["new"]["origin"]["actor"],
+        format!("test actor{}", "x".repeat(246))
+    );
+    assert_eq!(
+        v["new"]["origin"]["reason"],
+        format!("test reason{}", "x".repeat(245))
+    );
     assert_eq!(v["new"]["before"]["settings"]["vlan"], 20);
     assert_eq!(v["finish"]["after"]["settings"]["vlan"], 30);
 }
@@ -1308,6 +1351,7 @@ async fn mcp_update_records_the_client_name() {
         .await;
     assert_eq!(r["isError"], false, "{r}");
     let r = mcp.call("changes_show", json!({"target":"chg_0001"})).await;
+    assert_eq!(r["isError"], false, "{r}");
     let origin = &r["structuredContent"]["new"]["origin"];
     assert_eq!(origin["interface"], "mcp");
     assert_eq!(origin["client"], "write-client");
@@ -1337,6 +1381,7 @@ async fn mcp_result_has_change_id_diff_and_undoable() {
             json!({"target":"Guest","vlan":30,"dry_run":true}),
         )
         .await;
+    assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"]["status"], "dry_run");
     assert!(
         r["structuredContent"]
@@ -1348,7 +1393,12 @@ async fn mcp_result_has_change_id_diff_and_undoable() {
         .call("networks_update", json!({"target":"Guest","vlan":30}))
         .await;
     assert_eq!(r["isError"], true);
-    assert!(r["structuredContent"].to_string().contains("--force"));
+    assert!(
+        r["structuredContent"]
+            .to_string()
+            .contains("force argument")
+    );
+    assert!(!r["structuredContent"].to_string().contains("--force"));
     let r = mcp
         .call(
             "networks_update",
@@ -1375,6 +1425,7 @@ async fn mcp_result_has_change_id_diff_and_undoable() {
             json!({"target":"chg_0001","force":true,"dry_run":true}),
         )
         .await;
+    assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"]["status"], "dry_run");
     assert!(
         r["structuredContent"]["message"]
@@ -1422,9 +1473,24 @@ async fn protected_network_explains_force_does_not_help() {
             "networks", "update", "Guest", "--name", "Renamed", "--force",
         ])
         .await;
-    assert!(!o.status.success());
+    assert_eq!(o.status.code(), Some(6));
     assert!(stderr(&o).contains("protected"));
-    assert!(stderr(&o).contains("force does not help"));
+    assert!(stderr(&o).contains("--force does not help"));
+    let mut mcp = start_write_mcp(&f).await;
+    let r = mcp
+        .call(
+            "networks_update",
+            serde_json::json!({"target":"Guest","name":"Renamed","force":true}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["error"]["code"], "protected");
+    assert!(
+        r["structuredContent"]
+            .to_string()
+            .contains("force argument")
+    );
+    assert!(!r["structuredContent"].to_string().contains("--force"));
+    mcp.close().await;
 }
 
 #[tokio::test]
@@ -1547,7 +1613,34 @@ async fn mcp_unknown_outcome_includes_advice() {
     assert_eq!(error["details"]["change_id"], "chg_0001");
     let advice = error["details"]["advice"].as_str().unwrap();
     assert!(advice.contains("Do not repeat"));
-    assert!(advice.contains("netman changes show chg_0001"));
+    assert!(advice.contains("changes_show"));
+    assert!(!advice.contains("netman changes show"));
+    let r = mcp
+        .call("networks_update", json!({"target":"Guest","vlan":40}))
+        .await;
+    let error = &r["structuredContent"]["error"];
+    assert_eq!(error["code"], "unsettled");
+    assert_eq!(error["details"]["change_id"], "chg_0001");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("outcome is not known yet")
+    );
+    let advice = error["details"]["advice"].as_str().unwrap();
+    assert!(advice.contains("10 seconds"));
+    assert!(advice.contains("changes_show"));
+    assert!(!error.to_string().contains("force"));
+    assert_eq!(
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "update")
+            .count(),
+        1
+    );
     mcp.close().await;
 }
 

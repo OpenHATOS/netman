@@ -258,7 +258,7 @@ async fn guards_and_protected_networks() {
                 .await;
             if blocked {
                 assert!(
-                    matches!(finding, Err(e) if e.delivery == Delivery::Rejected && e.message.contains(key))
+                    matches!(finding, Ok(GuardFinding::Protected(reason)) if reason.contains(key))
                 );
             } else {
                 assert!(matches!(finding, Ok(GuardFinding::Risky(_))));
@@ -773,7 +773,7 @@ async fn protected_network_refuses_before_dry_run_or_history() {
                 .execute(find(op).unwrap(), request(inputs.clone(), true, dry))
                 .await
                 .unwrap_err();
-            assert!(e.to_string().contains(key));
+            assert!(matches!(e, Error::Protected { reason } if reason.contains(key)));
         }
     }
     let history = engine

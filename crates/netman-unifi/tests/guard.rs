@@ -227,7 +227,7 @@ async fn uplink_loop_terminates() {
 }
 
 #[tokio::test]
-async fn ipv6_client_and_hostname_console_are_protected() {
+async fn ipv6_client_and_console_are_protected() {
     let (s, _) = setup(true, false).await;
     s.reset().await;
     let rows = json!([
@@ -251,8 +251,7 @@ async fn ipv6_client_and_hostname_console_are_protected() {
             .mount(&s)
             .await;
     }
-    let mut url: reqwest::Url = s.uri().parse().unwrap();
-    url.set_host(Some("localhost")).unwrap();
+    let url = s.uri().parse().unwrap();
     let a = UnifiAdapter::connect(
         &ControllerConfig {
             vendor: "unifi".into(),
@@ -468,7 +467,9 @@ async fn protected_network_cannot_be_renamed() {
             patch: json!({"name":"New"}).as_object().unwrap(),
         })
         .await;
-    assert!(matches!(result,Err(e) if e.message.contains("attr_no_edit")));
+    assert!(
+        matches!(result,Ok(GuardFinding::Protected(reason)) if reason.contains("attr_no_edit"))
+    );
     assert!(s.received_requests().await.unwrap().is_empty());
 }
 

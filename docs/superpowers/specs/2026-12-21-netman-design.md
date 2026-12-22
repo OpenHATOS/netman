@@ -253,7 +253,7 @@ SQLite is the permanent record. The telemetry server may expire old data, so it 
 ## Output for scripts and agents
 
 - Readable tables by default, `--json` for a stable JSON form. Data goes to stdout and messages to stderr.
-- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift found by `state diff`, 4 conflict, 5 outcome unknown, 6 refused by the connection guard, 7 locked.
+- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift found by `state diff`, 4 conflict, 5 outcome unknown or earlier change unsettled, 6 refused by the connection guard or protected network, 7 locked.
 - No interactive prompts, other than in `init` and the editor opened by `config edit`.
 - MCP results use the same JSON. Change results include the change ID, the difference, and whether it can be undone.
 - An agent skill in `skills/netman/SKILL.md` teaches the workflow: look, change, verify, undo if wrong.
