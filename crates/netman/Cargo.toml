@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 netman-core = { path = "../netman-core" }
+netman-service = { path = "../netman-service" }
+toml.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros", "signal", "process"] }
@@ -21,7 +23,6 @@ zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
-netman-service = { path = "../netman-service" }
 age = { version = "0.13", default-features = false, features = ["legacy", "plugin"] }
 wiremock.workspace = true
 rustix = { version = "1", features = ["pty", "termios"] }

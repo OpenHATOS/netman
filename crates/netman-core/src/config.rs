@@ -50,7 +50,40 @@ impl Config {
                     .split(|&byte| byte == b'\n')
                     .count()
             });
-            Error::Config(format!("invalid configuration at line {line}"))
+            // Report only schema field names. TOML diagnostics can contain the
+            // rejected value, including an accidentally pasted credential.
+            let fields = [
+                "default_controller",
+                "controllers",
+                "telemetry",
+                "vendor",
+                "url",
+                "site",
+                "api_key_secret",
+                "ca_file",
+                "tls_insecure",
+                "enabled",
+                "endpoint",
+                "stream",
+                "auth_header_secret",
+            ];
+            let field_at_line = text
+                .lines()
+                .nth(line - 1)
+                .and_then(|line| line.split_once('='))
+                .map(|(key, _)| key.trim().trim_matches('"'));
+            let missing = e
+                .message()
+                .strip_prefix("missing field `")
+                .and_then(|field| field.strip_suffix('`'));
+            let field = fields
+                .iter()
+                .find(|field| Some(**field) == missing || Some(**field) == field_at_line);
+            let location = field.map_or_else(
+                || format!("line {line}"),
+                |field| format!("field {field} at line {line}"),
+            );
+            Error::Config(format!("invalid configuration at {location}"))
         })?;
         for controller in c.controllers.values() {
             if !controller.url.username().is_empty() || controller.url.password().is_some() {
@@ -196,6 +229,21 @@ auth_header_secret = "otlp-auth"
                 assert!(!error.contains("invented-password"));
                 assert!(!error.contains(url));
             }
+        }
+    }
+    #[test]
+    fn config_errors_name_fields() {
+        for (text, field) in [
+            (
+                SAMPLE.replace("enabled = true", "enabled = \"invented-value\""),
+                "enabled",
+            ),
+            (SAMPLE.replace("vendor = \"unifi\"\n", ""), "vendor"),
+            (SAMPLE.replace("https://example.invalid", "invalid"), "url"),
+        ] {
+            let message = Config::parse(&text).unwrap_err().to_string();
+            assert!(message.contains(field), "{message}");
+            assert!(!message.contains("invented-value"));
         }
     }
     #[test]

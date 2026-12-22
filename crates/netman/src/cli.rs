@@ -125,6 +125,20 @@ pub fn command() -> Command {
                 Command::new("remove").arg(positional("serial").value_parser(value_parser!(u32))),
             ),
     )
+    .subcommand(
+        Command::new("init")
+            .arg(arg("serial"))
+            .arg(arg("slot"))
+            .arg(arg("url"))
+            .arg(arg("site"))
+            .arg(flag("tls-insecure"))
+            .arg(flag("no-systemd")),
+    )
+    .subcommand(
+        Command::new("service")
+            .subcommand_required(true)
+            .subcommand(Command::new("run")),
+    )
     .subcommand(Command::new("status"))
     .subcommand(Command::new("lock"))
     .subcommand(Command::new("unlock"))
@@ -250,6 +264,9 @@ pub async fn run(root: &ArgMatches) -> Result<Value> {
     while let Some((name, sub)) = m.subcommand() {
         path.push(name);
         m = sub;
+    }
+    if path == ["init"] {
+        return crate::setup::init(root, m);
     }
     let env = Env::process();
     let socket =

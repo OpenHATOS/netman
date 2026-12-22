@@ -57,7 +57,7 @@ pub fn listener(socket: &Path) -> Result<UnixListener> {
     let metadata = fs::symlink_metadata(parent).map_err(storage)?;
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
         return Err(Error::Storage(
-            "socket directory must have mode 0700".into(),
+            "socket directory must have mode 0700; use chmod 0700 on the socket directory".into(),
         ));
     }
     // Serialize stale-socket inspection and binding inside this directory.
