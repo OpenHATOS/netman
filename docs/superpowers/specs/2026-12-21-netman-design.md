@@ -287,6 +287,17 @@ Run on 2026-12-22 against a UniFi OS gateway running Network 11.1, with a real Y
 - Device records hold secrets whose names do not start with `x_`, such as a syslog key and a guest token. Secret names are matched by ending as well.
 - Many fields of devices, ports and clients change by themselves within seconds. They are treated as live status and never count as changes.
 
+## Confirmed by the live write test
+
+Run on 2026-12-22 on the same gateway, with one test network that was removed afterwards.
+
+- An API key can create, update and delete networks. No second login is needed.
+- A partial update through the undocumented API changes only the fields sent. Changing the VLAN alone left every other setting as it was, including the domain name and the IPv6 router priority set just before.
+- Undoing a delete creates the network again with the same settings and a new ID.
+- For a moment after a network is created, official reads can fail: the network's own detail record, and once the list of firewall zones with HTTP 422. Reads are therefore tried again for up to about four seconds. Writes are never repeated.
+- After the test, all networks, WiFi networks, firewall zones and firewall policies were identical to before.
+- The first two runs stopped at those failed reads. The third passed from start to end.
+
 ## Unverified
 
 - Ubiquiti's own documentation site could not be read. unifly 0.16.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.

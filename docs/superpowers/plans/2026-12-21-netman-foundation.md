@@ -90,7 +90,7 @@ crates/netman/src/
 
 ---
 
-**Progress:** Tasks 1 to 14 and the final review are finished. Task 15 still needs its live write test to pass.
+**Progress:** All tasks, the final review and the live write test are finished.
 
 ### Task 1: Workspace, paths and config
 
@@ -938,7 +938,7 @@ async fn mcp_result_has_change_id_diff_and_undoable() {}
 
 The test is `#[ignore]`, and also fails at once unless `NETMAN_LIVE_TEST=1`. It talks to the installed service over the normal socket, so its changes appear in the real change log with the actor `live-test`.
 
-- [ ] **Step 1: Write the test.** A helper refuses any write whose target name does not start with `netman-test-`. Sequence:
+- [x] **Step 1: Write the test.** A helper refuses any write whose target name does not start with `netman-test-`. Sequence:
   1. Save the full JSON of every network from `networks list` in memory.
   2. Pick the first VLAN from 3900 to 3999 and the first `10.213.x.1/24` that no existing network uses or overlaps.
   3. Create `netman-test-<random>` with DHCP off.
@@ -950,8 +950,8 @@ The test is `#[ignore]`, and also fails at once unless `NETMAN_LIVE_TEST=1`. It 
 
   Cleanup deletes the test's own network by name even when an assertion fails, and prints the name if cleanup fails.
 
-- [ ] **Step 2: Run the gate without live access:** `cargo test -p netman --test live_unifi -- --ignored`. Expected: FAIL with a message naming `NETMAN_LIVE_TEST`.
-- [ ] **Step 3: Tell the owner the test is about to run**, and what it creates. They have already approved creating test networks. Then run it with `NETMAN_LIVE_TEST=1`. Expected: PASS.
-- [ ] **Step 4: If step 5 of the sequence shows side effects,** partial updates are not safe on this version. Stop, disable `networks update` in `UnifiAdapter::supports`, and bring the results to the owner. Do not try other write methods on the live console first.
-- [ ] **Step 5: Record results** in the spec. Write the README: what netman does, install with `cargo install --path crates/netman`, YubiKey setup, adding a second key, backups and what losing every key means, moving the API key out of other secret stores, what the YubiKey does and does not protect, CLI examples, MCP registration, the guard and its limits, undo, and where files live.
-- [ ] **Step 6: Run** `cargo test --workspace`, clippy and `cargo fmt --check`. Expected: PASS. Commit `test: verify network changes on a live console`.
+- [x] **Step 2: Run the gate without live access:** `cargo test -p netman --test live_unifi -- --ignored`. Expected: FAIL with a message naming `NETMAN_LIVE_TEST`.
+- [x] **Step 3: Tell the owner the test is about to run**, and what it creates. They have already approved creating test networks. Then run it with `NETMAN_LIVE_TEST=1`. Expected: PASS.
+- [x] **Step 4: If step 5 of the sequence shows side effects,** partial updates are not safe on this version. Stop, disable `networks update` in `UnifiAdapter::supports`, and bring the results to the owner. Do not try other write methods on the live console first.
+- [x] **Step 5: Record results** in the spec. Write the README: what netman does, install with `cargo install --path crates/netman`, YubiKey setup, adding a second key, backups and what losing every key means, moving the API key out of other secret stores, what the YubiKey does and does not protect, CLI examples, MCP registration, the guard and its limits, undo, and where files live.
+- [x] **Step 6: Run** `cargo test --workspace`, clippy and `cargo fmt --check`. Expected: PASS. Commit `test: verify network changes on a live console`.
