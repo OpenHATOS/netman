@@ -26,9 +26,9 @@ Until plan 2, changes are recorded in SQLite only. Expected state is recorded fr
 
 ## Global Constraints
 
-- Minimum Rust 1.94, edition 2024, resolver 3. License MIT.
+- Minimum Rust 1.100 (raised from 1.94 after Task 15), edition 2024, resolver 3. License MIT.
 - `unsafe_code = "forbid"`. Clippy `all` and `pedantic` at warn; `module_name_repetitions` allowed. `cargo clippy --workspace --all-targets -- -D warnings` must pass at every commit.
-- `unifly-api = "=0.16.0"`, a dependency of `netman-unifi` only. No unifly type appears in a public signature of that crate.
+- `unifly-api = "=0.17.0"` (0.16.0 until after Task 15), a dependency of `netman-unifi` only. No unifly type appears in a public signature of that crate.
 - Files: `keys.toml` and `config.toml.age` in `$XDG_CONFIG_HOME/netman` (default `~/.config/netman`), `netman.db` in `$XDG_DATA_HOME/netman` (default `~/.local/share/netman`), socket `$XDG_RUNTIME_DIR/netman/netman.sock`. Directories 0700, files 0600. `--config-dir`, `--db` and `--socket` override. An existing directory given by an override never has its mode changed.
 - Only the service process decrypts the config, opens the database, or contacts a controller. The one exception is `netman init`, which creates the first files.
 - The config text names secrets and never holds them. No command, response, log or error contains a secret value. Redacted values read `[redacted]`.

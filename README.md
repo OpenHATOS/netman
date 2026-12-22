@@ -4,7 +4,7 @@ Netman is a Rust command-line tool and MCP server for managing network devices, 
 
 ## Install and set up
 
-With Rust 1.94 or newer, install from the repository.
+With Rust 1.100 or newer, install from the repository.
 
 ```sh
 cargo install --locked --path crates/netman

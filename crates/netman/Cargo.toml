@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["net", "io-util", "rt", "macros", "signa
 tempfile.workspace = true
 rpassword = "7"
 shell-words = "1"
-signal-hook = "0.3"
+signal-hook = "0.4"
 zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 
@@ -36,5 +36,5 @@ age = { version = "0.13", default-features = false, features = ["legacy", "plugi
 wiremock.workspace = true
 rustix = { version = "1", features = ["pty", "termios"] }
 netman-unifi = { path = "../netman-unifi" }
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

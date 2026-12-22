@@ -165,7 +165,7 @@ pub fn parse_id(s: &str) -> Result<i64> {
 fn pending(c: &NewChange) -> Change {
     Change {
         id: 0,
-        created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        created_at: jiff::Timestamp::now().to_string(),
         trace_id: Uuid::new_v4().simple().to_string(),
         new: c.clone(),
         finish: Finish {

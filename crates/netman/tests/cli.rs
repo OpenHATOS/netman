@@ -1975,7 +1975,7 @@ async fn untrusted_certificate_message_survives_reads() {
     .with_no_client_auth()
     .with_single_cert(
         vec![generated.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()).into(),
+        PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
     )
     .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));

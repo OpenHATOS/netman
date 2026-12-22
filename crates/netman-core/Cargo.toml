@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
-chrono.workspace = true
+jiff.workspace = true
 rusqlite.workspace = true
 uuid.workspace = true
 getrandom = "0.4"

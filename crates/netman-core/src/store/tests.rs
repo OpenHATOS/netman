@@ -183,7 +183,7 @@ fn pending_change_survives_reopen() {
     assert_eq!(rows[0].new, change());
     assert_eq!(rows[0].trace_id.len(), 32);
     assert!(rows[0].trace_id.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert!(chrono::DateTime::parse_from_rfc3339(&rows[0].created_at).is_ok());
+    assert!(rows[0].created_at.parse::<jiff::Timestamp>().is_ok());
     let other = store.insert_pending(&change()).unwrap();
     let rows = store
         .changes(&ChangeFilter {

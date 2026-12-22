@@ -386,9 +386,11 @@ impl Engine {
             .rev()
             .filter(|c| c.new.scope == self.scope)
         {
-            let old_enough = chrono::DateTime::parse_from_rfc3339(&c.created_at)
+            let old_enough = c
+                .created_at
+                .parse::<jiff::Timestamp>()
                 .ok()
-                .and_then(|t| chrono::Utc::now().signed_duration_since(t).to_std().ok())
+                .and_then(|t| Duration::try_from(jiff::Timestamp::now().duration_since(t)).ok())
                 .is_some_and(|age| age >= self.settle_delay);
             let related = self.store.related_changes(&c.new)?;
             if related.iter().any(|later| {
