@@ -38,7 +38,7 @@ Back up `keys.toml`, `config.toml.age` and `netman.db` together. Stop the socket
 
 If your API key is currently in sops, move it directly into netman using stdin (for example, `sops --decrypt --extract '["unifi_api_key"]' secrets.yaml | netman secret set home-api-key`) or `netman secret set home-api-key --from-env UNIFI_API_KEY`. Verify with `netman config check`, remove the old copy from sops, and rotate the controller key if older copies remain accessible. Avoid storing secrets in the TOML configuration or command arguments.
 
-The YubiKey protects configuration and history at rest. The service locks when its key is removed. With PIN and touch disabled, any program running as your user while the key is plugged in can use the socket or decrypt the configuration itself. Agents can change networks without asking, by your choice when granting them access. Changes are logged and successful network changes can be undone, subject to conflicts and guard checks.
+The YubiKey protects configuration and history at rest. When its key is removed, the service finishes in-flight work, clears secrets and exits. Subsequent commands report that it is locked. With PIN and touch disabled, any program running as your user while the key is plugged in can use the socket or decrypt the configuration itself. Agents can change networks without asking, by your choice when granting them access. Changes are logged and successful network changes can be undone, subject to conflicts and guard checks.
 
 ## CLI
 
@@ -55,7 +55,7 @@ netman undo chg_0001 --dry-run
 
 Use `--help` for the full command list. `--controller` selects a configured controller. Use `--set KEY=VALUE` or `--json-settings FILE` for vendor-specific settings. `--actor` or `NETMAN_ACTOR` labels your changes.
 
-The connection guard checks VLAN and subnet conflicts and whether a change could disrupt the service's path to the controller, including its network, client and uplink devices. It refuses risky changes, including when the path is unclear. `--force` overrides that refusal and can disconnect you. It also overrides an unsettled earlier change. Protected networks still cannot be edited or deleted. The guard is best effort and cannot predict every interaction. `--dry-run` previews the change without sending it.
+The connection guard checks VLAN and subnet conflicts and whether a change could disrupt the service's path to the controller, including its network, client and uplink devices. It refuses risky changes, including when the path is unclear. `--force` overrides that refusal and can disconnect you. It also overrides an unsettled earlier change. WAN, VPN and system networks cannot be changed. The default network can be edited but cannot be deleted. Other networks may have edit or delete protection. The guard is best effort and cannot predict every interaction. `--dry-run` previews the change without sending it.
 
 Undo creates a new logged change, restores altered fields, and recreates a deleted network with a new vendor ID. If fields have changed since the original write, undo refuses the conflict unless `--overwrite` is provided. A write with an unknown outcome must be checked in the change log before retrying.
 
@@ -82,6 +82,6 @@ The server uses the same private socket, guard and change history as the CLI. Us
 | Encrypted history | `~/.local/share/netman/netman.db` |
 | Private service socket | `$XDG_RUNTIME_DIR/netman/netman.sock` |
 
-`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the config and data directories. `netman lock` and `netman unlock` control service access.
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the config and data directories. The global `--config-dir`, `--db` and `--socket` flags override the config directory, database file and service socket respectively. `netman lock` and `netman unlock` control service access.
 
 See the [design specification](docs/superpowers/specs/2026-12-21-netman-design.md) for details.

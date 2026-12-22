@@ -257,7 +257,7 @@ async fn live_sequence_mock_failures() {
         let (f, mock, records, _task) = live_console(false).await;
         let before = records.lock().unwrap().clone();
         let socket = f.socket();
-        let error = tokio::task::spawn_blocking(move || {
+        let (error, messages, test_name, socket) = tokio::task::spawn_blocking(move || {
             let interrupted = AtomicBool::new(false);
             let mut test_name = String::new();
             let mut test_id = String::new();
@@ -267,147 +267,158 @@ async fn live_sequence_mock_failures() {
             let mut deleted = false;
             let mut checking_delete = false;
             let mut triggered = false;
-            live::run(
-                |tool, inputs| {
-                    let mut response = live::socket_call(&socket, tool, inputs.clone())?;
-                    if tool == "networks_show" {
-                        shows += 1;
-                    }
-                    match tool {
-                        "networks_create" => {
-                            test_name = inputs["name"].as_str().unwrap().into();
-                            test_id = response["resource"]["id"].as_str().unwrap().into();
+            let mut messages = Vec::new();
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                live::run_with(
+                    &socket,
+                    |tool, inputs, timeout| {
+                        let mut response =
+                            live::socket_call(&socket, tool, inputs.clone(), timeout)?;
+                        if tool == "networks_show" {
+                            shows += 1;
                         }
-                        "networks_update" => {
-                            updates += 1;
-                            if fault == LiveFault::Interrupt {
-                                interrupted.store(true, Ordering::SeqCst);
+                        match tool {
+                            "networks_create" => {
+                                test_name = inputs["name"].as_str().unwrap().into();
+                                test_id = response["resource"]["id"].as_str().unwrap().into();
                             }
-                        }
-                        "networks_delete" => deleted = true,
-                        "undo" => {
-                            undos += 1;
-                            if undos == 2 {
+                            "networks_update" => {
+                                updates += 1;
+                                if fault == LiveFault::Interrupt {
+                                    interrupted.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            "networks_delete" => deleted = true,
+                            "undo" => {
+                                undos += 1;
+                                if undos == 2 {
+                                    match fault {
+                                        LiveFault::UndoUnknown
+                                        | LiveFault::UndoAmbiguousRecovery
+                                        | LiveFault::UndoExistingIdRecovery
+                                        | LiveFault::UndoNoMatchRecovery => {
+                                            return Err("outcome_unknown".into());
+                                        }
+                                        LiveFault::UndoMissingId => {
+                                            response["resource"]["id"] = serde_json::Value::Null;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            "changes_show" if deleted && undos == 1 => {
+                                checking_delete = true;
                                 match fault {
-                                    LiveFault::UndoUnknown
-                                    | LiveFault::UndoAmbiguousRecovery
-                                    | LiveFault::UndoExistingIdRecovery
-                                    | LiveFault::UndoNoMatchRecovery => {
-                                        return Err("outcome_unknown".into());
+                                    LiveFault::DeleteRecordAction => {
+                                        response["new"]["action"] = json!("update");
                                     }
-                                    LiveFault::UndoMissingId => {
-                                        response["resource"]["id"] = serde_json::Value::Null;
+                                    LiveFault::DeleteRecordOutcome => {
+                                        response["finish"]["outcome"] = json!("unknown");
                                     }
+                                    LiveFault::DeleteRecordActor => {
+                                        response["new"]["origin"]["actor"] = json!("other");
+                                    }
+                                    LiveFault::DeleteRecordId => {
+                                        response["new"]["before"]["id"] = json!("other");
+                                    }
+                                    LiveFault::DeleteRecordVendorId => {
+                                        response["new"]["vendor_id"] = json!("other");
+                                    }
+                                    LiveFault::DeleteRecordOtherTestName => {
+                                        response["new"]["before"]["name"] =
+                                            json!("netman-test-other");
+                                    }
+                                    LiveFault::DeleteRecordName => {
+                                        response["new"]["before"]["name"] = json!("ordinary");
+                                    }
+                                    LiveFault::DeleteRecordRead => return Err("read failed".into()),
                                     _ => {}
                                 }
                             }
-                        }
-                        "changes_show" if deleted && undos == 1 => {
-                            checking_delete = true;
-                            match fault {
-                                LiveFault::DeleteRecordAction => {
-                                    response["new"]["action"] = json!("update");
-                                }
-                                LiveFault::DeleteRecordOutcome => {
-                                    response["finish"]["outcome"] = json!("unknown");
-                                }
-                                LiveFault::DeleteRecordActor => {
-                                    response["new"]["origin"]["actor"] = json!("other");
-                                }
-                                LiveFault::DeleteRecordId => {
-                                    response["new"]["before"]["id"] = json!("other");
-                                }
-                                LiveFault::DeleteRecordVendorId => {
-                                    response["new"]["vendor_id"] = json!("other");
-                                }
-                                LiveFault::DeleteRecordOtherTestName => {
-                                    response["new"]["before"]["name"] = json!("netman-test-other");
-                                }
-                                LiveFault::DeleteRecordName => {
-                                    response["new"]["before"]["name"] = json!("ordinary");
-                                }
-                                LiveFault::DeleteRecordRead => return Err("read failed".into()),
-                                _ => {}
+                            "networks_list"
+                                if fault == LiveFault::ExistingTest && test_name.is_empty() =>
+                            {
+                                response["items"].as_array_mut().unwrap().push(
+                                    json!({"id":"old","name":"netman-test-old","settings":{}}),
+                                );
                             }
-                        }
-                        "networks_list"
-                            if fault == LiveFault::ExistingTest && test_name.is_empty() =>
-                        {
-                            response["items"]
-                                .as_array_mut()
-                                .unwrap()
-                                .push(json!({"id":"old","name":"netman-test-old","settings":{}}));
-                        }
-                        "networks_list"
-                            if checking_delete
-                                && undos == 1
-                                && !triggered
-                                && matches!(
-                                    fault,
-                                    LiveFault::DeleteIdPresent
-                                        | LiveFault::DeleteNamePresent
-                                        | LiveFault::DeleteListRead
-                                ) =>
-                        {
-                            triggered = true;
-                            match fault {
-                                LiveFault::DeleteIdPresent => response["items"]
+                            "networks_list"
+                                if checking_delete
+                                    && undos == 1
+                                    && !triggered
+                                    && matches!(
+                                        fault,
+                                        LiveFault::DeleteIdPresent
+                                            | LiveFault::DeleteNamePresent
+                                            | LiveFault::DeleteListRead
+                                    ) =>
+                            {
+                                triggered = true;
+                                match fault {
+                                    LiveFault::DeleteIdPresent => response["items"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .push(json!({"id":test_id,"name":"ordinary"})),
+                                    LiveFault::DeleteNamePresent => response["items"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .push(json!({"id":"different","name":test_name})),
+                                    LiveFault::DeleteListRead => return Err("read failed".into()),
+                                    _ => {}
+                                }
+                            }
+                            "networks_list" if undos == 2 => match fault {
+                                LiveFault::UndoAmbiguousRecovery => response["items"]
                                     .as_array_mut()
                                     .unwrap()
-                                    .push(json!({"id":test_id,"name":"ordinary"})),
-                                LiveFault::DeleteNamePresent => response["items"]
+                                    .push(json!({"id":"duplicate","name":test_name})),
+                                LiveFault::UndoExistingIdRecovery => {
+                                    let items = response["items"].as_array_mut().unwrap();
+                                    items.retain(|n| n["name"] != test_name);
+                                    items[0]["name"] = json!(test_name);
+                                }
+                                LiveFault::UndoNoMatchRecovery => response["items"]
                                     .as_array_mut()
                                     .unwrap()
-                                    .push(json!({"id":"different","name":test_name})),
-                                LiveFault::DeleteListRead => return Err("read failed".into()),
+                                    .retain(|n| n["name"] != test_name),
                                 _ => {}
+                            },
+                            "networks_show"
+                                if !triggered
+                                    && fault == LiveFault::WrongLiveName
+                                    && shows == 3 =>
+                            {
+                                triggered = true;
+                                response["name"] = json!("ordinary");
                             }
-                        }
-                        "networks_list" if undos == 2 => match fault {
-                            LiveFault::UndoAmbiguousRecovery => response["items"]
-                                .as_array_mut()
-                                .unwrap()
-                                .push(json!({"id":"duplicate","name":test_name})),
-                            LiveFault::UndoExistingIdRecovery => {
-                                let items = response["items"].as_array_mut().unwrap();
-                                items.retain(|n| n["name"] != test_name);
-                                items[0]["name"] = json!(test_name);
+                            "networks_show"
+                                if !triggered && updates == 1 && fault == LiveFault::Assertion =>
+                            {
+                                triggered = true;
+                                response["settings"]["domain_name"] = json!("wrong");
                             }
-                            LiveFault::UndoNoMatchRecovery => response["items"]
-                                .as_array_mut()
-                                .unwrap()
-                                .retain(|n| n["name"] != test_name),
+                            "networks_show"
+                                if undos == 2
+                                    && fault == LiveFault::UndoWrongReadName
+                                    && !triggered =>
+                            {
+                                triggered = true;
+                                response["name"] = json!("ordinary");
+                            }
                             _ => {}
-                        },
-                        "networks_show"
-                            if !triggered && fault == LiveFault::WrongLiveName && shows == 2 =>
-                        {
-                            triggered = true;
-                            response["name"] = json!("ordinary");
                         }
-                        "networks_show"
-                            if !triggered && updates == 1 && fault == LiveFault::Assertion =>
-                        {
-                            triggered = true;
-                            response["settings"]["domain_name"] = json!("wrong");
-                        }
-                        "networks_show"
-                            if undos == 2
-                                && fault == LiveFault::UndoWrongReadName
-                                && !triggered =>
-                        {
-                            triggered = true;
-                            response["name"] = json!("ordinary");
-                        }
-                        _ => {}
-                    }
-                    Ok(response)
-                },
-                &interrupted,
-            );
+                        Ok(response)
+                    },
+                    &interrupted,
+                    |_| {},
+                    |line| messages.push(line),
+                );
+            }))
+            .unwrap_err();
+            (error, messages, test_name, socket)
         })
         .await
-        .unwrap_err();
+        .unwrap();
         let expected = match fault {
             LiveFault::Assertion => "different fields: domain_name",
             LiveFault::Interrupt => "test interrupted",
@@ -431,13 +442,32 @@ async fn live_sequence_mock_failures() {
             | LiveFault::UndoExistingIdRecovery
             | LiveFault::UndoNoMatchRecovery => "undo failed (outcome_unknown)",
         };
-        let panic = error.into_panic();
+        let panic = error;
         let message = panic
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap();
         assert!(message.contains(expected), "{fault:?}: {message}");
+        let fallback = messages.iter().find(|m| m.contains("cleanup failed"));
+        if matches!(
+            fault,
+            LiveFault::UndoAmbiguousRecovery | LiveFault::UndoExistingIdRecovery
+        ) {
+            let fallback = fallback.expect("recovery must print removal command");
+            assert!(fallback.contains(&test_name));
+            assert!(fallback.contains(&format!("--socket '{}'", socket.display())));
+            assert!(fallback.contains(&format!("networks delete '{test_name}'")));
+        } else {
+            assert!(fallback.is_none(), "{fault:?}: {messages:?}");
+            if fault == LiveFault::UndoNoMatchRecovery {
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.contains("no test network was left"))
+                );
+            }
+        }
         let requests = mock.received_requests().await.unwrap();
         let creates = requests
             .iter()
@@ -471,4 +501,329 @@ async fn live_sequence_mock_failures() {
             assert_eq!(*records.lock().unwrap(), before, "{fault:?}");
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupFault {
+    CreateLost,
+    CreateAbsent,
+    CreateMissingId,
+    CreateRefused,
+    UpdateLost,
+    UndoUpdateLost,
+    UndoDeleteRefused,
+    FirstDeleteUnknown,
+    FirstDeleteRefused,
+    FinalDeleteUnknown,
+    FinalDeleteApplied,
+    CleanupDeleteUnknown,
+    CleanupDeleteApplied,
+    InitialSignal,
+    CleanupSignal,
+}
+
+struct CleanupResult {
+    name: String,
+    socket: std::path::PathBuf,
+    messages: Vec<String>,
+    waits: Vec<Duration>,
+    writes: Vec<String>,
+    reads: usize,
+    remaining: usize,
+    http_deletes: usize,
+}
+
+#[allow(clippy::too_many_lines)] // Keep the socket-boundary fault injection and observed request counts together.
+async fn cleanup_fault(fault: CleanupFault) -> CleanupResult {
+    let (f, mock, records, _task) = live_console(false).await;
+    let before = records.lock().unwrap().len();
+    let socket = f.socket().with_file_name("mock space's.sock");
+    std::os::unix::fs::symlink(f.socket(), &socket).unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let interrupted = AtomicBool::new(false);
+        let mut name = String::new();
+        let mut messages = Vec::new();
+        let mut waits = Vec::new();
+        let mut writes = Vec::new();
+        let mut reads = 0;
+        let mut deletes = 0;
+        let mut undos = 0;
+        let mut wants_cleanup = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            live::run_with(
+                &socket,
+                |tool, inputs, timeout| {
+                    if matches!(
+                        tool,
+                        "networks_create" | "networks_update" | "networks_delete" | "undo"
+                    ) {
+                        writes.push(tool.to_owned());
+                    } else {
+                        reads += 1;
+                    }
+                    if tool == "networks_create" {
+                        name = inputs["name"].as_str().unwrap().into();
+                        if fault == CleanupFault::CreateAbsent {
+                            return Err("socket read failed".into());
+                        }
+                        if fault == CleanupFault::CreateRefused {
+                            return Err("refused".into());
+                        }
+                    }
+                    if tool == "networks_delete" {
+                        deletes += 1;
+                        if fault == CleanupFault::FirstDeleteRefused && deletes == 1 {
+                            return Err("refused".into());
+                        }
+                        if (fault == CleanupFault::FirstDeleteUnknown && deletes == 1)
+                            || (fault == CleanupFault::FinalDeleteUnknown && deletes == 2)
+                            || fault == CleanupFault::CleanupDeleteUnknown
+                        {
+                            return Err("outcome_unknown".into());
+                        }
+                    }
+                    if tool == "undo" {
+                        undos += 1;
+                        if fault == CleanupFault::UndoDeleteRefused && undos == 2 {
+                            return Err("refused".into());
+                        }
+                    }
+                    let mut response = live::socket_call(&socket, tool, inputs, timeout)?;
+                    if tool == "networks_list" && reads == 1 && fault == CleanupFault::InitialSignal
+                    {
+                        interrupted.store(true, Ordering::SeqCst);
+                    }
+                    if tool == "networks_create" && fault == CleanupFault::CreateMissingId {
+                        response["resource"]["id"] = Value::Null;
+                    }
+                    if tool == "networks_create" && fault == CleanupFault::CreateLost {
+                        return Err("socket read failed".into());
+                    }
+                    if tool == "networks_update" {
+                        if fault == CleanupFault::UpdateLost {
+                            return Err("outcome_unknown".into());
+                        }
+                        if matches!(
+                            fault,
+                            CleanupFault::CleanupDeleteUnknown
+                                | CleanupFault::CleanupDeleteApplied
+                                | CleanupFault::CleanupSignal
+                        ) && !wants_cleanup
+                        {
+                            wants_cleanup = true;
+                            return Err("refused".into());
+                        }
+                    }
+                    if wants_cleanup
+                        && tool == "networks_list"
+                        && fault == CleanupFault::CleanupSignal
+                    {
+                        interrupted.store(true, Ordering::SeqCst);
+                    }
+                    if tool == "undo" && undos == 1 && fault == CleanupFault::UndoUpdateLost {
+                        return Err("socket read failed".into());
+                    }
+                    if tool == "networks_delete"
+                        && ((deletes == 2 && fault == CleanupFault::FinalDeleteApplied)
+                            || fault == CleanupFault::CleanupDeleteApplied)
+                    {
+                        return Err("socket read failed".into());
+                    }
+                    Ok(response)
+                },
+                &interrupted,
+                |duration| waits.push(duration),
+                |line| messages.push(line),
+            );
+        }));
+        assert!(result.is_err(), "fault {fault:?} did not fail the sequence");
+        CleanupResult {
+            name,
+            socket,
+            messages,
+            waits,
+            writes,
+            reads,
+            remaining: 0,
+            http_deletes: 0,
+        }
+    })
+    .await
+    .unwrap();
+    let mut result = result;
+    result.remaining = records.lock().unwrap().len() - before;
+    result.http_deletes = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .count();
+    result
+}
+
+#[tokio::test]
+async fn live_r40_unknown_create_and_update() {
+    for fault in [
+        CleanupFault::CreateLost,
+        CleanupFault::CreateAbsent,
+        CleanupFault::CreateMissingId,
+        CleanupFault::UpdateLost,
+        CleanupFault::UndoUpdateLost,
+    ] {
+        let result = cleanup_fault(fault).await;
+        assert_eq!(result.remaining, 0, "{fault:?}");
+        assert_eq!(
+            result
+                .writes
+                .iter()
+                .filter(|w| *w == "networks_create")
+                .count(),
+            1
+        );
+        let updates = result
+            .writes
+            .iter()
+            .filter(|w| *w == "networks_update")
+            .count();
+        assert_eq!(
+            updates,
+            match fault {
+                CleanupFault::UpdateLost => 1,
+                CleanupFault::UndoUpdateLost => 2,
+                _ => 0,
+            }
+        );
+        assert_eq!(
+            result.writes.iter().filter(|w| *w == "undo").count(),
+            usize::from(fault == CleanupFault::UndoUpdateLost)
+        );
+        assert_eq!(
+            result.http_deletes,
+            usize::from(fault != CleanupFault::CreateAbsent),
+            "{fault:?}"
+        );
+        let waited = result.waits.iter().sum::<Duration>();
+        if fault == CleanupFault::CreateMissingId {
+            assert!(waited.is_zero(), "settled create should not wait");
+        } else if fault == CleanupFault::CreateAbsent {
+            assert!(
+                waited >= Duration::from_secs(20),
+                "two absence reads must be separated"
+            );
+        } else {
+            assert!(waited >= Duration::from_secs(15), "{fault:?}");
+        }
+        assert!(
+            !result.messages.iter().any(|m| m.contains("cleanup failed")),
+            "{fault:?}"
+        );
+        if fault == CleanupFault::CreateAbsent {
+            assert!(
+                result
+                    .messages
+                    .iter()
+                    .any(|m| m.contains("no test network was left"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_r40_unknown_delete_never_retries() {
+    for (fault, deletes, remaining, http) in [
+        (CleanupFault::FirstDeleteUnknown, 1, 1, 0),
+        (CleanupFault::FinalDeleteUnknown, 2, 1, 1),
+        (CleanupFault::FinalDeleteApplied, 2, 0, 2),
+        (CleanupFault::CleanupDeleteUnknown, 1, 1, 0),
+        (CleanupFault::CleanupDeleteApplied, 1, 0, 1),
+    ] {
+        let result = cleanup_fault(fault).await;
+        assert_eq!(
+            result
+                .writes
+                .iter()
+                .filter(|w| *w == "networks_delete")
+                .count(),
+            deletes,
+            "{fault:?}"
+        );
+        assert_eq!(result.remaining, remaining, "{fault:?}");
+        assert_eq!(result.http_deletes, http, "{fault:?}");
+        if remaining == 1 {
+            assert!(result.waits.iter().sum::<Duration>() >= Duration::from_secs(29));
+            assert_eq!(
+                result
+                    .messages
+                    .iter()
+                    .filter(|m| m.contains("cleanup failed"))
+                    .count(),
+                1
+            );
+            let fallback = result
+                .messages
+                .iter()
+                .find(|m| m.contains("cleanup failed"))
+                .expect("fallback");
+            assert!(fallback.contains(&result.name));
+            let command = fallback.split_once("remove with: ").unwrap().1;
+            let args = shell_words::split(command).unwrap();
+            assert_eq!(
+                &args[..3],
+                &["netman", "--socket", result.socket.to_str().unwrap()]
+            );
+            assert_eq!(&args[3..5], &["networks", "delete"]);
+            assert_eq!(
+                args[5],
+                if fault == CleanupFault::FinalDeleteUnknown {
+                    "external-1"
+                } else {
+                    "external-0"
+                }
+            );
+        } else {
+            assert!(!result.messages.iter().any(|m| m.contains("cleanup failed")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_r40_definite_refusal_has_no_false_fallback() {
+    for fault in [
+        CleanupFault::CreateRefused,
+        CleanupFault::UndoDeleteRefused,
+        CleanupFault::FirstDeleteRefused,
+    ] {
+        let result = cleanup_fault(fault).await;
+        assert_eq!(result.remaining, 0);
+        assert_eq!(result.waits, [] as [Duration; 0]);
+        assert_eq!(
+            result.http_deletes,
+            usize::from(fault != CleanupFault::CreateRefused)
+        );
+        assert!(
+            !result.messages.iter().any(|m| m.contains("cleanup failed")),
+            "{fault:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_r40_signals_before_write_and_during_cleanup() {
+    let initial = cleanup_fault(CleanupFault::InitialSignal).await;
+    assert_eq!(initial.writes, [] as [String; 0]);
+    assert_eq!(
+        initial.reads, 1,
+        "interrupt must stop initial reads promptly"
+    );
+    assert_eq!(initial.messages, [] as [String; 0]);
+    let cleanup = cleanup_fault(CleanupFault::CleanupSignal).await;
+    assert_eq!(cleanup.remaining, 0);
+    assert_eq!(cleanup.http_deletes, 1);
+    assert!(
+        !cleanup
+            .messages
+            .iter()
+            .any(|m| m.contains("cleanup failed"))
+    );
 }

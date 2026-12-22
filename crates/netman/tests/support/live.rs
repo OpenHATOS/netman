@@ -16,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PREFIX: &str = "netman-test-";
@@ -35,9 +35,61 @@ const READ_ONLY: &[&str] = &[
     "attr_*",
 ];
 
-type Reply = Result<Value, String>;
+#[derive(Debug)]
+pub struct CallError {
+    code: String,
+    change_id: Option<String>,
+}
 
-pub fn socket_call(socket: &Path, tool: &str, inputs: Value) -> Reply {
+impl From<&str> for CallError {
+    fn from(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            change_id: None,
+        }
+    }
+}
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.code)
+    }
+}
+type Reply = Result<Value, CallError>;
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteKind {
+    Create,
+    Update,
+    Delete,
+    Recreate,
+}
+#[derive(Clone, Debug)]
+enum WriteEnd {
+    Never,
+    NotDone,
+    Succeeded(WriteKind),
+    Unknown(WriteKind, Option<String>),
+}
+
+impl CallError {
+    fn definitely_not_done(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "refused"
+                | "usage"
+                | "protected"
+                | "conflict"
+                | "unsettled"
+                | "locked"
+                | "socket connection failed"
+                | "socket timeout setup failed"
+        )
+    }
+}
+
+pub fn socket_call(socket: &Path, tool: &str, inputs: Value, timeout: Duration) -> Reply {
     let Value::Object(inputs) = inputs else {
         panic!("object inputs");
     };
@@ -57,40 +109,55 @@ pub fn socket_call(socket: &Path, tool: &str, inputs: Value) -> Reply {
         },
     };
     let mut stream =
-        UnixStream::connect(socket).map_err(|_| "socket connection failed".to_owned())?;
-    let timeout = Some(Duration::from_secs(120));
+        UnixStream::connect(socket).map_err(|_| CallError::from("socket connection failed"))?;
+    let timeout = Some(timeout);
     stream
         .set_read_timeout(timeout)
-        .map_err(|_| "socket timeout setup failed".to_owned())?;
+        .map_err(|_| CallError::from("socket timeout setup failed"))?;
     stream
         .set_write_timeout(timeout)
-        .map_err(|_| "socket timeout setup failed".to_owned())?;
+        .map_err(|_| CallError::from("socket timeout setup failed"))?;
     let mut request = serde_json::to_vec(&request).expect("encode request");
     request.push(b'\n');
     stream
         .write_all(&request)
-        .map_err(|_| "socket write failed".to_owned())?;
+        .map_err(|_| CallError::from("socket write failed"))?;
     let mut line = String::new();
     BufReader::new(stream)
         .read_line(&mut line)
-        .map_err(|_| "socket read failed".to_owned())?;
-    match serde_json::from_str(&line).map_err(|_| "invalid socket response".to_owned())? {
+        .map_err(|_| CallError::from("socket read failed"))?;
+    match serde_json::from_str(&line).map_err(|_| CallError::from("invalid socket response"))? {
         WireResponse::Ok(value) => Ok(value),
-        WireResponse::Err { code, .. } => Err(code),
+        WireResponse::Err { code, details, .. } => Err(CallError {
+            code,
+            change_id: details["change_id"].as_str().map(str::to_owned),
+        }),
     }
 }
 
 pub fn run_socket(socket: &Path) {
+    let socket = std::path::absolute(socket).expect("resolve service socket path");
     let interrupted = Arc::new(AtomicBool::new(false));
-    let signal = signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
-        .expect("install Ctrl-C handler");
+    let signals = [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ]
+    .map(|signal| {
+        signal_hook::flag::register(signal, interrupted.clone()).expect("install signal handler")
+    });
     let result = catch_unwind(AssertUnwindSafe(|| {
-        run(
-            |tool, inputs| socket_call(socket, tool, inputs),
+        run_with(
+            &socket,
+            |tool, inputs, timeout| socket_call(&socket, tool, inputs, timeout),
             &interrupted,
+            std::thread::sleep,
+            |line| eprintln!("{line}"),
         );
     }));
-    signal_hook::low_level::unregister(signal);
+    for signal in signals {
+        signal_hook::low_level::unregister(signal);
+    }
     if let Err(error) = result {
         resume_unwind(error);
     }
@@ -176,17 +243,28 @@ struct Run<'a, F> {
     call: F,
     name: String,
     owned: Option<String>,
+    fallback_id: Option<String>,
     previous: BTreeSet<String>,
     changes: BTreeSet<String>,
-    recover_undo: bool,
-    create_attempted: bool,
+    last: WriteEnd,
     interrupted: &'a AtomicBool,
     cleaning: bool,
 }
 
-impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
+impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
     fn read(&mut self, tool: &str, inputs: Value) -> Value {
-        (self.call)(tool, inputs).unwrap_or_else(|code| panic!("{tool} failed ({code})"))
+        self.check_interrupt();
+        let response = (self.call)(tool, inputs, READ_TIMEOUT)
+            .unwrap_or_else(|code| panic!("{tool} failed ({code})"));
+        self.check_interrupt();
+        response
+    }
+
+    fn check_interrupt(&self) {
+        assert!(
+            self.cleaning || !self.interrupted.load(Ordering::SeqCst),
+            "test interrupted"
+        );
     }
 
     fn networks(&mut self) -> Vec<Value> {
@@ -202,7 +280,7 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
     }
 
     // Every write, including cleanup, goes through this guard.
-    fn write(&mut self, tool: &str, inputs: Value, undo_delete: bool) -> Value {
+    fn guard_write(&mut self, tool: &str, inputs: &Value, undo_delete: bool) {
         guard_name(&self.name);
         for name in inputs
             .get("name")
@@ -213,7 +291,7 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
             assert!(name == &self.name, "wrong requested name");
         }
         if tool == "networks_create" {
-            guard_name(string(&inputs, "name"));
+            guard_name(string(inputs, "name"));
             assert!(inputs["name"] == self.name, "wrong create name");
             for network in self.networks() {
                 let name = string(&network, "name");
@@ -222,7 +300,7 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
         } else {
             let id = self.owned.clone().expect("no owned ID");
             if tool == "undo" {
-                let target = string(&inputs, "target");
+                let target = string(inputs, "target");
                 assert!(
                     self.changes.contains(target),
                     "undo change was not made by this run"
@@ -279,21 +357,64 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
                 self.owned_live(&id);
             }
         }
-        assert!(
-            self.cleaning || !self.interrupted.load(Ordering::SeqCst),
-            "test interrupted"
-        );
-        if tool == "networks_create" {
-            self.create_attempted = true;
+    }
+
+    fn write(&mut self, tool: &str, inputs: Value, undo_delete: bool) -> Value {
+        self.guard_write(tool, &inputs, undo_delete);
+        self.check_interrupt();
+        let kind = match tool {
+            "networks_create" => WriteKind::Create,
+            "networks_delete" => WriteKind::Delete,
+            "undo" if undo_delete => WriteKind::Recreate,
+            _ => WriteKind::Update,
+        };
+        if matches!(kind, WriteKind::Create | WriteKind::Recreate) {
+            self.fallback_id = None;
         }
-        if undo_delete {
-            self.recover_undo = true;
+        let deleted_id = if kind == WriteKind::Recreate {
+            self.owned.take()
+        } else {
+            None
+        };
+        self.last = WriteEnd::Unknown(kind, None);
+        let response = match (self.call)(tool, inputs, READ_TIMEOUT) {
+            Ok(response) => response,
+            Err(error) => {
+                self.last = if error.definitely_not_done() {
+                    WriteEnd::NotDone
+                } else {
+                    WriteEnd::Unknown(kind, error.change_id.clone())
+                };
+                panic!("{tool} failed ({error})");
+            }
+        };
+        let change_id = response["change_id"].as_str().map(str::to_owned);
+        let id = change_id.as_ref().expect("missing change_id");
+        self.changes.insert(id.clone());
+        if kind != WriteKind::Delete {
+            self.last = WriteEnd::Unknown(kind, change_id);
+            let id = string(&response["resource"], "id");
+            assert!(!id.is_empty(), "missing id");
+            if matches!(kind, WriteKind::Create | WriteKind::Recreate) {
+                assert!(
+                    !self.previous.contains(id),
+                    "created ID existed before test"
+                );
+                assert!(
+                    deleted_id.as_deref() != Some(id),
+                    "recreated ID did not change"
+                );
+                self.fallback_id = Some(id.into());
+                self.owned_live(id);
+                self.owned = Some(id.into());
+            } else {
+                assert!(
+                    self.owned.as_deref() == Some(id),
+                    "missing update read-back ID"
+                );
+            }
         }
-        let response =
-            (self.call)(tool, inputs).unwrap_or_else(|code| panic!("{tool} failed ({code})"));
-        if let Some(change_id) = response["change_id"].as_str() {
-            self.changes.insert(change_id.into());
-        }
+        self.last = WriteEnd::Succeeded(kind);
         response
     }
 
@@ -311,35 +432,160 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
             .collect()
     }
 
-    fn cleanup(&mut self) {
+    fn cleanup(&mut self, wait: &mut impl FnMut(Duration), emit: &mut impl FnMut(String)) {
+        assert!(!self.cleaning, "cleanup already started");
         self.cleaning = true;
-        let networks = self.networks();
-        if self.recover_undo {
-            let found: Vec<_> = networks.iter().filter(|n| n["name"] == self.name).collect();
-            assert!(
-                found.len() == 1,
-                "cleanup could not identify exactly one recreated ID"
-            );
-            let id = string(found[0], "id");
-            assert!(
-                !self.previous.contains(id),
-                "recreated ID existed before test"
-            );
-            self.owned_live(id);
-            self.owned = Some(id.into());
-        }
-        if let Some(id) = self.owned.clone() {
-            if networks.iter().any(|n| n["id"] == id) {
-                self.write("networks_delete", json!({"target":id}), false);
+        match self.last.clone() {
+            WriteEnd::Never => return,
+            WriteEnd::Unknown(WriteKind::Delete, _) | WriteEnd::Succeeded(WriteKind::Delete) => {
+                self.poll_deleted(wait);
+                return;
             }
-            assert!(
-                !self
-                    .networks()
-                    .iter()
-                    .any(|n| n["id"] == id || n["name"] == self.name),
-                "cleanup verification failed"
-            );
+            WriteEnd::Unknown(kind, change_id) => {
+                self.wait_for_settlement(change_id.as_deref(), wait);
+                if matches!(kind, WriteKind::Create | WriteKind::Recreate)
+                    && !self.recover_created(wait, emit)
+                {
+                    return;
+                }
+            }
+            WriteEnd::NotDone | WriteEnd::Succeeded(_) => {}
         }
+        let networks = self.networks();
+        if self.absent(&networks) {
+            return;
+        }
+        if let Some(id) = self.owned.clone()
+            && networks.iter().any(|n| n["id"] == id)
+        {
+            let sent = catch_unwind(AssertUnwindSafe(|| {
+                self.write("networks_delete", json!({"target":id}), false)
+            }));
+            if let Err(error) = sent {
+                if matches!(self.last, WriteEnd::Unknown(WriteKind::Delete, _)) {
+                    self.poll_deleted(wait);
+                    return;
+                }
+                let networks = self.networks();
+                if self.absent(&networks) {
+                    return;
+                }
+                resume_unwind(error);
+            }
+        }
+        let networks = self.networks();
+        assert!(self.absent(&networks), "cleanup verification failed");
+    }
+
+    fn absent(&self, networks: &[Value]) -> bool {
+        !networks.iter().any(|n| {
+            n["name"] == self.name || self.owned.as_deref().is_some_and(|id| n["id"] == id)
+        })
+    }
+
+    fn poll_deleted(&mut self, wait: &mut impl FnMut(Duration)) {
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let limit = Duration::from_secs(30);
+        loop {
+            let elapsed = started.elapsed().max(waited);
+            if elapsed >= limit {
+                break;
+            }
+            let timeout = limit.saturating_sub(elapsed).min(POLL_INTERVAL);
+            if let Ok(list) = (self.call)("networks_list", json!({}), timeout)
+                && let Some(networks) = list["items"].as_array()
+                && self.absent(networks)
+            {
+                return;
+            }
+            let elapsed = started.elapsed().max(waited);
+            if elapsed >= limit {
+                break;
+            }
+            let remaining = limit.saturating_sub(elapsed);
+            if remaining <= Duration::from_secs(1) {
+                break;
+            }
+            let delay = remaining
+                .saturating_sub(Duration::from_secs(1))
+                .min(POLL_INTERVAL);
+            wait(delay);
+            waited += delay;
+        }
+        // Reserve the final second for a last bounded read.
+        panic!("delete outcome remains unclear after polling");
+    }
+
+    fn wait_for_settlement(&mut self, change_id: Option<&str>, wait: &mut impl FnMut(Duration)) {
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let limit = Duration::from_secs(15);
+        loop {
+            let elapsed = started.elapsed().max(waited);
+            if elapsed >= limit {
+                return;
+            }
+            if let Some(id) = change_id
+                && let Ok(record) = (self.call)(
+                    "changes_show",
+                    json!({"target":id}),
+                    limit.saturating_sub(elapsed).min(POLL_INTERVAL),
+                )
+                && matches!(
+                    record["finish"]["outcome"].as_str(),
+                    Some("succeeded" | "failed")
+                )
+            {
+                return;
+            }
+            let elapsed = started.elapsed().max(waited);
+            if elapsed >= limit {
+                return;
+            }
+            let delay = limit.saturating_sub(elapsed).min(POLL_INTERVAL);
+            wait(delay);
+            waited += delay;
+        }
+    }
+
+    fn recover_created(
+        &mut self,
+        wait: &mut impl FnMut(Duration),
+        emit: &mut impl FnMut(String),
+    ) -> bool {
+        for attempt in 0..2 {
+            let networks = self.networks();
+            assert!(
+                !networks.iter().any(|n| self
+                    .fallback_id
+                    .as_deref()
+                    .is_some_and(|id| n["id"] == id)
+                    && n["name"] != self.name),
+                "candidate name changed"
+            );
+            let found: Vec<_> = networks.iter().filter(|n| n["name"] == self.name).collect();
+            match found.as_slice() {
+                [] if attempt == 0 => wait(POLL_INTERVAL),
+                [] => {
+                    emit(format!("no test network was left ({})", self.name));
+                    return false;
+                }
+                [network] => {
+                    let id = string(network, "id");
+                    assert!(
+                        !self.previous.contains(id),
+                        "recreated ID existed before test"
+                    );
+                    self.fallback_id = Some(id.into());
+                    self.owned_live(id);
+                    self.owned = Some(id.into());
+                    return true;
+                }
+                _ => panic!("cleanup could not identify exactly one recreated ID"),
+            }
+        }
+        unreachable!()
     }
 
     fn sequence(&mut self, interrupted: &AtomicBool) {
@@ -362,34 +608,8 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
             json!({"name":self.name,"vlan":vlan,"settings":{"ip_subnet":subnet,"dhcpd_enabled":false}}),
             false,
         );
-        let id = if let Some(id) = created["resource"]["id"].as_str() {
-            id.to_owned()
-        } else {
-            // The write may have succeeded even if its read-back failed. Use the
-            // stored ID only when the service records this run's create.
-            let change = self.read(
-                "changes_show",
-                json!({"target":string(&created,"change_id")}),
-            );
-            assert!(
-                change["new"]["action"] == "create"
-                    && change["new"]["name"] == self.name
-                    && change["new"]["origin"]["actor"] == "live-test",
-                "unverified create record"
-            );
-            string(&change["new"], "vendor_id").to_owned()
-        };
-        assert!(
-            !self.previous.contains(&id),
-            "created ID existed before test"
-        );
-        self.owned = Some(id.clone());
-        self.create_attempted = false;
+        let id = string(&created["resource"], "id").to_owned();
         let initial = self.owned_live(&id);
-        assert!(
-            created["resource"]["id"].is_string(),
-            "create read-back missing ID"
-        );
         assert!(
             initial["settings"]["vlan"] == vlan,
             "different fields: vlan"
@@ -415,14 +635,11 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
             "recreated ID existed before test"
         );
         let recreated = self.owned_live(&new_id);
-        self.owned = Some(new_id.clone());
-        self.recover_undo = false;
         fields(&recreated["settings"], &restored["settings"], READ_ONLY);
         self.report_policies(&before_aux[2]);
         check();
         self.write("networks_delete", json!({"target":new_id}), false);
-        self.cleanup();
-        self.owned = None;
+
         self.verify_snapshot(before, &before_aux);
         check();
     }
@@ -549,7 +766,18 @@ impl<F: FnMut(&str, Value) -> Reply> Run<'_, F> {
     }
 }
 
-pub fn run<F: FnMut(&str, Value) -> Reply>(call: F, interrupted: &AtomicBool) {
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+pub fn run_with<F: FnMut(&str, Value, Duration) -> Reply>(
+    socket: &Path,
+    call: F,
+    interrupted: &AtomicBool,
+    mut wait: impl FnMut(Duration),
+    mut emit: impl FnMut(String),
+) {
+    let socket = std::path::absolute(socket).expect("resolve service socket path");
     let temp = tempfile::Builder::new()
         .prefix(PREFIX)
         .tempdir()
@@ -565,23 +793,29 @@ pub fn run<F: FnMut(&str, Value) -> Reply>(call: F, interrupted: &AtomicBool) {
         call,
         name,
         owned: None,
+        fallback_id: None,
         previous: BTreeSet::new(),
         changes: BTreeSet::new(),
-        recover_undo: false,
-        create_attempted: false,
+        last: WriteEnd::Never,
         interrupted,
         cleaning: false,
     };
     let result = catch_unwind(AssertUnwindSafe(|| run.sequence(interrupted)));
     if let Err(error) = result {
-        if run.create_attempted
-            || ((run.owned.is_some() || run.recover_undo)
-                && catch_unwind(AssertUnwindSafe(|| run.cleanup())).is_err())
+        if !matches!(run.last, WriteEnd::Never)
+            && catch_unwind(AssertUnwindSafe(|| run.cleanup(&mut wait, &mut emit))).is_err()
         {
-            eprintln!(
-                "cleanup failed for {}; remove with: netman --socket \"$NETMAN_LIVE_SOCKET\" networks delete '{}'",
-                run.name, run.name
-            );
+            let target = run
+                .owned
+                .as_deref()
+                .or(run.fallback_id.as_deref())
+                .unwrap_or(&run.name);
+            emit(format!(
+                "cleanup failed for {}; remove with: netman --socket {} networks delete {}",
+                run.name,
+                shell_quote(&socket.to_string_lossy()),
+                shell_quote(target)
+            ));
         }
         resume_unwind(error);
     }
@@ -600,7 +834,7 @@ mod guard_tests {
         ] {
             let mut writes = 0;
             let mut run = Run {
-                call: |tool: &str, _| {
+                call: |tool: &str, _, _| {
                     if tool == "networks_show" {
                         Ok(json!({"id":"owned","name":actual}))
                     } else {
@@ -610,10 +844,10 @@ mod guard_tests {
                 },
                 name: run_name.into(),
                 owned: Some("owned".into()),
+                fallback_id: None,
                 previous: BTreeSet::new(),
                 changes: BTreeSet::new(),
-                recover_undo: false,
-                create_attempted: false,
+                last: WriteEnd::Never,
                 interrupted: &AtomicBool::new(false),
                 cleaning: false,
             };
@@ -633,16 +867,16 @@ mod guard_tests {
     fn live_guard_rejects_undo_not_made_by_this_run() {
         let mut calls = 0;
         let mut run = Run {
-            call: |_: &str, _| {
+            call: |_: &str, _, _| {
                 calls += 1;
                 Ok(json!({}))
             },
             name: "netman-test-owned".into(),
             owned: Some("owned".into()),
+            fallback_id: None,
             previous: BTreeSet::new(),
             changes: BTreeSet::new(),
-            recover_undo: false,
-            create_attempted: false,
+            last: WriteEnd::Never,
             interrupted: &AtomicBool::new(false),
             cleaning: false,
         };
