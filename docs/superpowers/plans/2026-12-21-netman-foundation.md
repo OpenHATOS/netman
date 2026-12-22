@@ -90,7 +90,7 @@ crates/netman/src/
 
 ---
 
-**Progress:** Tasks 1 to 11 are finished. Next is Task 12.
+**Progress:** Tasks 1 to 14 and the final review are finished. Task 15 still needs its live write test to pass.
 
 ### Task 1: Workspace, paths and config
 
@@ -841,7 +841,7 @@ async fn a_field_that_did_not_exist_before_is_reported() { /* before lacks "x": 
 
 Input mapping: `name`→`name`; `vlan`→`vlan` and `vlan_enabled: true`; `subnet`→`ip_subnet`; `dhcp`→`dhcpd_enabled`; `dhcp_start`→`dhcpd_start`; `dhcp_stop`→`dhcpd_stop`; `enabled`→`enabled`. Create adds `purpose: "corporate"` and `networkgroup: "LAN"`, or `purpose: "vlan-only"` when no subnet is given.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 async fn update_sends_only_changed_keys() { /* body equals {"vlan":30,"vlan_enabled":true} exactly */ }
@@ -856,10 +856,10 @@ fn inputs_are_validated() {
 fn read_only_settings_are_refused() { /* settings {"_id":"x"} and, on update, {"purpose":"wan"}: Usage naming the key */ }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p netman-unifi --test networks`. Expected: FAIL.
-- [ ] **Step 3: Implement.** When an update gives DHCP addresses without a subnet, the range is checked by the console, not netman.
-- [ ] **Step 4: Run** the tests and clippy. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: write UniFi networks`
+- [x] **Step 2: Run** `cargo test -p netman-unifi --test networks`. Expected: FAIL.
+- [x] **Step 3: Implement.** When an update gives DHCP addresses without a subnet, the range is checked by the console, not netman.
+- [x] **Step 4: Run** the tests and clippy. Expected: PASS.
+- [x] **Step 5: Commit** `feat: write UniFi networks`
 
 ---
 
@@ -878,7 +878,7 @@ fn read_only_settings_are_refused() { /* settings {"_id":"x"} and, on update, {"
 2. The network whose `ip_subnet` contains the controller's address.
 3. The networks containing the `ip` of the client's switch or AP (`sw_mac`, `ap_mac`) and of each device above it, followed through `uplink.uplink_mac`. Stop on a repeat.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 async fn own_network_is_risky() { /* update vlan, and delete: Risky, reason names the network and says why */ }
@@ -892,10 +892,10 @@ async fn missing_client_entry_is_path_unknown() {}
 async fn uplink_loop_terminates() {}
 ```
 
-- [ ] **Step 2: Run** `cargo test -p netman-unifi --test guard`. Expected: FAIL.
-- [ ] **Step 3: Implement.** `harmless` for networks is `name` only. If the client is unknown but the target contains the controller's address, the answer is still `Risky`.
-- [ ] **Step 4: Run** the tests and clippy. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: protect netman's own connection`
+- [x] **Step 2: Run** `cargo test -p netman-unifi --test guard`. Expected: FAIL.
+- [x] **Step 3: Implement.** `harmless` for networks is `name` only. If the client is unknown but the target contains the controller's address, the answer is still `Risky`.
+- [x] **Step 4: Run** the tests and clippy. Expected: PASS.
+- [x] **Step 5: Commit** `feat: protect netman's own connection`
 
 ---
 
@@ -907,7 +907,7 @@ async fn uplink_loop_terminates() {}
 **Interfaces:**
 - Consumes: `ChangeResult`, `Engine::execute` for Config operations
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 async fn update_prints_change_and_id() {
@@ -923,10 +923,10 @@ async fn mcp_update_records_the_client_name() {}
 async fn mcp_result_has_change_id_diff_and_undoable() {}
 ```
 
-- [ ] **Step 2: Run** `cargo test -p netman`. Expected: FAIL.
-- [ ] **Step 3: Implement** the output and flags.
-- [ ] **Step 4: Run** `cargo test --workspace` and clippy. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: expose changes and undo in CLI and MCP`
+- [x] **Step 2: Run** `cargo test -p netman`. Expected: FAIL.
+- [x] **Step 3: Implement** the output and flags.
+- [x] **Step 4: Run** `cargo test --workspace` and clippy. Expected: PASS.
+- [x] **Step 5: Commit** `feat: expose changes and undo in CLI and MCP`
 
 ---
 
