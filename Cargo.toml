@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/netman-core", "crates/netman-unifi", "crates/netman", "crates/netman-service"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Repeating a module name in a public item is allowed by the project style.
+module_name_repetitions = "allow"
+
+[workspace.dependencies]
+pcsc = "2.9"
+yubikey = "=0.9.0-rc.0"
+async-trait = "0.1"
+chrono = "0.4"
+clap = { version = "4.6", features = ["env", "string"] }
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = "1"
+toml = "1.2"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+assert_cmd = "2.2"
+tempfile = "3"
+wiremock = "0.6"
