@@ -699,7 +699,7 @@ mod tests {
         let service = tokio::spawn(run_inner(
             listener(&f.socket).unwrap(),
             state,
-            Duration::from_millis(250),
+            Duration::from_secs(5),
         ));
         let client = f.clone();
         let request = tokio::spawn(async move { client.request(read()).await });
@@ -714,12 +714,47 @@ mod tests {
         assert!(
             matches!(request.await.unwrap(), WireResponse::Err { code, message, .. } if code == "locked" && message.contains("did not answer"))
         );
-        f.source.unlock_block.release();
         tokio::time::timeout(Duration::from_secs(1), service)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(!f.options.db.exists());
+        assert!(!f.source.unlock_block.finished.load(Ordering::SeqCst));
+        f.source.unlock_block.release();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!f.options.db.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_abandons_unlock_worker() {
+        let f = Arc::new(Fixture::new());
+        let mut state = State::new(f.options.clone(), f.source.clone());
+        state.unlock_timeout = Duration::from_secs(5);
+        f.source.unlock_block.start();
+        let service = tokio::spawn(run_inner(
+            listener(&f.socket).unwrap(),
+            state,
+            Duration::from_secs(5),
+        ));
+        let client = f.clone();
+        let request = tokio::spawn(async move { client.request(read()).await });
+        f.source.unlock_block.entered().await;
+        assert!(matches!(
+            f.request(Body::Admin(Admin::Stop)).await,
+            WireResponse::Ok(_)
+        ));
+        assert!(
+            matches!(request.await.unwrap(), WireResponse::Err { code, .. } if code == "locked")
+        );
+        tokio::time::timeout(Duration::from_secs(1), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!f.source.unlock_block.finished.load(Ordering::SeqCst));
+        f.source.unlock_block.release();
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!f.options.db.exists());
     }
 

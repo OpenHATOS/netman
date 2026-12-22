@@ -204,17 +204,13 @@ impl State {
         if self.unlocked.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let guard = self.blocking.start()?;
+        let _guard = self.blocking.start()?;
         let source = self.source.clone();
         let paths = self.options.paths.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let deadline = tokio::time::Instant::now() + self.unlock_timeout;
         std::thread::Builder::new()
             .spawn(move || {
-                if guard.0.inner.lock().unwrap().closed {
-                    return;
-                }
-                let _guard = guard;
                 let result = Vault::unlock(&paths, source.as_ref());
                 let _ = sender.send((tokio::time::Instant::now(), result));
             })
