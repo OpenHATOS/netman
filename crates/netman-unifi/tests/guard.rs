@@ -16,7 +16,7 @@ fn networks() -> Value {
         {"_id":"users","name":"Users","purpose":"corporate","ip_subnet":"198.51.100.1/24","vlan":10},
         {"_id":"console","name":"Console","purpose":"corporate","ip_subnet":"127.0.0.1/24","vlan":20},
         {"_id":"default","name":"Default","purpose":"corporate","ip_subnet":"192.0.2.1/24","attr_hidden_id":"default","attr_no_delete":true},
-        {"_id":"guest","name":"Guest","purpose":"guest","ip_subnet":"203.0.113.1/24","vlan":30}
+        {"_id":"guest","name":"Guest","purpose":"guest","ip_subnet":"203.0.113.1/24","vlan":"30"}
     ])
 }
 fn devices(looped: bool) -> Value {
@@ -509,5 +509,32 @@ async fn gateway_markers_allow_complete_path() {
             check(&a, "guest", Action::Delete, json!({})).await,
             GuardFinding::Safe
         );
+    }
+}
+
+#[tokio::test]
+async fn create_on_unlisted_local_path() {
+    let (_s, a) = setup(true, false).await;
+    let a = a.with_local_ip("10.8.0.5".parse().unwrap());
+    assert!(matches!(
+        check(&a, "", Action::Create, json!({"ip_subnet":"10.8.0.1/24"})).await,
+        GuardFinding::Risky(_)
+    ));
+    assert!(matches!(
+        check(&a, "", Action::Create, json!({"ip_subnet":"10.9.0.1/24"})).await,
+        GuardFinding::PathUnknown(_)
+    ));
+}
+
+#[tokio::test]
+async fn unusual_vlan_enablement_and_networkgroup_are_risky() {
+    let (_s, a) = setup(true, false).await;
+    for patch in [json!({"vlan_enabled":false}), json!({"networkgroup":"WAN"})] {
+        for action in [Action::Create, Action::Update] {
+            assert!(matches!(
+                check(&a, "guest", action, patch.clone()).await,
+                GuardFinding::Risky(_)
+            ));
+        }
     }
 }

@@ -141,6 +141,10 @@ async fn run_inner(listener: UnixListener, state: State, drain: Duration) -> Res
 }
 
 async fn run_shared(listener: UnixListener, state: Arc<State>, drain: Duration) -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(storage)?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(storage)?;
     let lock = instance_lock(&state.options.db)?;
     state.refresh_status(None);
     let mut connections = JoinSet::new();
@@ -153,10 +157,13 @@ async fn run_shared(listener: UnixListener, state: Arc<State>, drain: Duration) 
     let mut accept_after = Instant::now();
     let timed_out = loop {
         tokio::select! {
+            _ = terminate.recv() => state.close(),
+            _ = interrupt.recv() => state.close(),
             accepted = async {
                 tokio::time::sleep_until(accept_after).await;
                 listener.accept().await
             } => {
+                // During the drain, dispatch refuses new work with locked.
                 let (mut stream, _) = match accepted {
                     Ok(value) => value,
                     Err(error) => {

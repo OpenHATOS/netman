@@ -172,6 +172,9 @@ impl Engine {
         let schema = self.schema(c.new.kind);
         let after = c.finish.after.as_ref();
         if c.new.action == Action::Create {
+            if c.matched_by_name {
+                warnings.push("Create was matched by name; identity cannot be confirmed".into());
+            }
             let expected = after.map_or(&c.new.requested, |r| &r.settings);
             let fields = diff(expected, &live.settings, schema)
                 .into_iter()

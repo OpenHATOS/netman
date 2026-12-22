@@ -134,6 +134,8 @@ pub struct Change {
     /// Older records may lack this information.
     #[serde(default)]
     pub settled_late: Option<bool>,
+    #[serde(default)]
+    pub matched_by_name: bool,
     pub expected_before: Option<Settings>,
     pub expected_after: Option<Settings>,
 }
@@ -174,6 +176,7 @@ fn pending(c: &NewChange) -> Change {
         },
         state_only: false,
         settled_late: Some(false),
+        matched_by_name: false,
         expected_before: None,
         expected_after: None,
     }
@@ -278,6 +281,7 @@ impl Store {
         c.finish = f.clone();
         c.settled_late = Some(delayed);
         if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
+            c.matched_by_name = c.new.vendor_id.is_none() && f.after.is_some();
             c.new.vendor_id = f
                 .after
                 .as_ref()
@@ -374,6 +378,15 @@ impl Store {
             ],
         )
     }
+    pub(crate) fn related_changes(&self, c: &NewChange) -> Result<Vec<Change>> {
+        list(
+            &*self.lock()?,
+            "SELECT id,record FROM changes WHERE controller=?1 AND kind=?2
+             AND json_extract(record, '$.new.scope.site')=?3",
+            params![c.scope.controller, c.kind.as_str(), c.scope.site],
+        )
+    }
+
     /// List pending or unknown changes for a controller.
     /// # Errors
     /// Returns an error if storage fails.

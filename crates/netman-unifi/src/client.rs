@@ -61,7 +61,7 @@ fn transport_error(
     connect: bool,
     status: Option<u16>,
 ) -> VendorError {
-    if certificate_error(error) {
+    if connect && certificate_error(error) {
         tls_error()
     } else if timeout {
         failure(Delivery::Unknown, "request timed out")
@@ -475,6 +475,10 @@ mod tests {
         let error = transport_error(&transport, false, true, None);
         assert_eq!(error.delivery, Delivery::NotSent);
         assert!(error.message.contains("ca_file") && error.message.contains("tls_insecure"));
+        assert_eq!(
+            transport_error(&transport, true, false, None).delivery,
+            Delivery::Unknown
+        );
     }
 
     #[tokio::test]

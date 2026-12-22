@@ -95,13 +95,22 @@ fn protect_ip(path: &mut OwnPath, networks: &[Value], ip: IpAddr, why: &str) -> 
     found
 }
 
+fn vlan_number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
 fn conflict_check(
     networks: &[Value],
     patch: &netman_core::model::Settings,
     current_id: Option<&str>,
 ) -> GuardFinding {
+    if patch.get("vlan_enabled").is_some_and(|v| v != true)
+        || patch.get("networkgroup").is_some_and(|v| v != "LAN")
+    {
+        return risky("Changing VLAN enablement or network group may affect connectivity.".into());
+    }
     let subnet = patch.get("ip_subnet").and_then(Subnet::parse);
-    let vlan = patch.get("vlan").and_then(Value::as_u64);
+    let vlan = patch.get("vlan").and_then(vlan_number);
     if patch.contains_key("ip_subnet") && subnet.is_none() {
         return risky("The network ip_subnet cannot be checked for conflicts.".into());
     }
@@ -130,7 +139,7 @@ fn conflict_check(
         }
         if let Some(vlan) = vlan {
             let existing = &network["vlan"];
-            if let Some(other) = existing.as_u64() {
+            if let Some(other) = vlan_number(existing) {
                 if vlan == other {
                     return risky(format!("Network {} already uses this VLAN.", name(network)));
                 }
@@ -220,6 +229,40 @@ fn follow_uplink<'a>(
     }
 }
 
+fn create_check(
+    networks: &[Value],
+    controller: &Url,
+    local: Option<IpAddr>,
+    patch: &netman_core::model::Settings,
+) -> GuardFinding {
+    let conflict = conflict_check(networks, patch, None);
+    if conflict != GuardFinding::Safe {
+        return conflict;
+    }
+    if let Some(subnet) = patch.get("ip_subnet").and_then(Subnet::parse) {
+        let local = local.or_else(|| local_ip(controller));
+        if local.is_some_and(|ip| subnet.contains(ip))
+            || addresses(controller)
+                .iter()
+                .any(|addr| subnet.contains(addr.ip()))
+        {
+            return risky(
+                "The new subnet contains this computer's or the console's address.".into(),
+            );
+        }
+        if local.is_none_or(|ip| {
+            !networks
+                .iter()
+                .any(|n| Subnet::parse(&n["ip_subnet"]).is_some_and(|s| s.contains(ip)))
+        }) {
+            return GuardFinding::PathUnknown(
+                "This computer's network path could not be identified.".into(),
+            );
+        }
+    }
+    GuardFinding::Safe
+}
+
 pub(crate) async fn check(
     client: &Client,
     controller: &Url,
@@ -227,8 +270,12 @@ pub(crate) async fn check(
     planned: &Planned<'_>,
 ) -> GuardFinding {
     if planned.action == Action::Update
-        && planned.patch.len() == 1
-        && planned.patch.contains_key("name")
+        && !planned.patch.is_empty()
+        && planned.patch.keys().all(|key| {
+            crate::kinds::schema(planned.kind)
+                .harmless
+                .contains(&key.as_str())
+        })
     {
         return GuardFinding::Safe;
     }
@@ -241,7 +288,7 @@ pub(crate) async fn check(
         return unknown("the network list could not be read");
     };
     if planned.action == Action::Create {
-        return conflict_check(&networks, planned.patch, None);
+        return create_check(&networks, controller, local, planned.patch);
     }
     let Some(id) = planned
         .current

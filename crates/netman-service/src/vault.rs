@@ -51,6 +51,8 @@ struct Plaintext {
     version: u32,
     config: Zeroizing<String>,
     database_key: Zeroizing<String>,
+    #[serde(default)]
+    database_created: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_database_key: Option<Zeroizing<String>>,
     secrets: BTreeMap<String, Zeroizing<String>>,
@@ -67,6 +69,8 @@ pub struct Vault {
     next_database_key: Option<Zeroizing<[u8; 32]>>,
     unlocked_by: EnrolledKey,
     presence: Arc<dyn Presence>,
+    key_removal_touched: bool,
+    database_warning: bool,
 }
 
 fn contains_recipient(keys: &[EnrolledKey], key: &EnrolledKey) -> bool {
@@ -223,6 +227,7 @@ impl Vault {
             config: Zeroizing::new(config_text.into()),
             database_key: Zeroizing::new(hex::encode(database_key.as_slice())),
             next_database_key: None,
+            database_created: Some(false),
             secrets: BTreeMap::new(),
             enrolled_keys: keys.keys.clone(),
         };
@@ -273,6 +278,8 @@ impl Vault {
             next_database_key,
             unlocked_by,
             presence: Arc::from(presence),
+            key_removal_touched: false,
+            database_warning: false,
         })
     }
 
@@ -516,9 +523,37 @@ impl Vault {
         // the directory sync or subsequent ciphertext rename fails.
         file.persist(&self.paths.keys)
             .map_err(|error| storage(error.error))?;
+        self.key_removal_touched = true;
         self.keys = keys;
         self.ignored_keys = ignored_keys(&self.keys, &self.plaintext);
         sync_parent(&self.paths.keys)
+    }
+
+    pub(crate) fn begin_key_removal(&mut self) {
+        self.key_removal_touched = self.next_db_key().is_some();
+    }
+    pub(crate) fn warn_missing_database(&mut self) {
+        self.database_warning = true;
+    }
+    pub(crate) fn database_warning(&self) -> bool {
+        self.database_warning
+    }
+
+    pub(crate) fn key_removal_touched(&self) -> bool {
+        self.key_removal_touched
+    }
+
+    pub(crate) fn database_created(&self) -> Option<bool> {
+        self.plaintext.database_created
+    }
+
+    pub(crate) fn mark_database_created(&mut self) -> Result<()> {
+        if self.database_created() != Some(true) {
+            let mut plaintext = self.plaintext.clone();
+            plaintext.database_created = Some(true);
+            self.save(plaintext)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn presence(&self) -> Arc<dyn Presence> {
@@ -986,6 +1021,26 @@ mod tests {
                 undoes: None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn legacy_vault_missing_database_warns_and_becomes_tracked() {
+        let (dir, paths, source, _) = setup();
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let mut legacy = vault.plaintext.clone();
+        legacy.database_created = None;
+        vault.save(legacy).unwrap();
+        drop(vault);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        assert_eq!(vault.database_created(), None);
+        let path = dir.path().join("db");
+        drop(crate::database::open(&mut vault, &path).unwrap());
+        assert!(vault.database_warning());
+        assert_eq!(vault.database_created(), Some(true));
+        fs::remove_file(&path).unwrap();
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        assert!(crate::database::open(&mut vault, &path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

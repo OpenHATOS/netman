@@ -165,6 +165,7 @@ async fn inputs_are_validated() {
         json!({"vlan":0}),
         json!({"vlan":1}),
         json!({"vlan":4095}),
+        json!({"dhcp_start":"192.168.50.20","dhcp_stop":"192.168.50.10"}),
         json!({"subnet":"192.168.50.0/24"}),
         json!({"subnet":"banana"}),
         json!({"subnet":"192.168.50.1/24","dhcp_start":"192.168.51.2"}),
@@ -845,10 +846,19 @@ async fn undo_delete_recreates_exact_stored_settings() {
         )
         .await
         .unwrap();
+    assert!(matches!(
+        engine
+            .execute(
+                find("undo").unwrap(),
+                request(json!({"target":deleted["change_id"]}), false, false)
+            )
+            .await,
+        Err(Error::Refused { .. })
+    ));
     let undone = engine
         .execute(
             find("undo").unwrap(),
-            request(json!({"target":deleted["change_id"]}), false, false),
+            request(json!({"target":deleted["change_id"]}), true, false),
         )
         .await
         .unwrap();

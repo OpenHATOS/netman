@@ -244,7 +244,7 @@ impl Engine {
             .adapter
             .get(kind, target)
             .await
-            .map_err(Error::Vendor)?
+            .map_err(|error| crate::pipeline::sanitized_error(error, &[], &[], true))?
         {
             return Ok(resource);
         }
@@ -252,7 +252,7 @@ impl Engine {
             .adapter
             .list(kind)
             .await
-            .map_err(Error::Vendor)?
+            .map_err(|error| crate::pipeline::sanitized_error(error, &[], &[], true))?
             .into_iter()
             .filter(|r| r.name == target)
             .collect();
@@ -265,7 +265,7 @@ impl Engine {
                 .adapter
                 .get(kind, &candidates[0].id)
                 .await
-                .map_err(Error::Vendor)?
+                .map_err(|error| crate::pipeline::sanitized_error(error, &[], &[], true))?
                 .ok_or_else(|| Error::NotFound(format!("{} {target} not found", kind.as_str()))),
             _ => Err(Error::Ambiguous {
                 name: target.into(),
@@ -698,6 +698,7 @@ mod tests {
             },
             state_only: false,
             settled_late: Some(false),
+            matched_by_name: false,
             expected_before: Some(settings.clone()),
             expected_after: Some(settings),
         };

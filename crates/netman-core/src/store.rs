@@ -41,8 +41,28 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-fn storage(_: impl std::error::Error) -> Error {
-    Error::Storage("database operation failed".into())
+fn storage(error: impl std::error::Error + 'static) -> Error {
+    let error: &dyn std::error::Error = &error;
+    let reason = if let Some(sql) = error.downcast_ref::<rusqlite::Error>() {
+        match sql.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DiskFull) => "disk full",
+            Some(
+                rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::CannotOpen,
+            ) => "permission denied or database inaccessible",
+            _ => "database operation failed",
+        }
+    } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.kind() {
+            ErrorKind::PermissionDenied => "database permission denied",
+            ErrorKind::StorageFull => "database disk full",
+            _ => "database operation failed",
+        }
+    } else {
+        "database operation failed"
+    };
+    Error::Storage(reason.into())
 }
 fn encode<T: serde::Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(storage)

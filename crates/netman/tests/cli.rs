@@ -1687,3 +1687,189 @@ async fn live_sequence_mock_console() {
 
 #[path = "support/live_mock.rs"]
 mod live_mock;
+
+#[tokio::test]
+async fn lost_change_reply_cli_and_mcp() {
+    let f = Fixture::new();
+    let listener = listener(&f.socket()).unwrap();
+    let worker = tokio::spawn(async move {
+        for reply in [
+            Vec::new(),
+            b"broken\n".to_vec(),
+            vec![b'x'; netman_core::protocol::MAX_MESSAGE + 2],
+        ] {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut String::new()).await.unwrap();
+                let _ = reader.get_mut().write_all(&reply).await;
+            }
+        }
+    });
+    let mut session =
+        mcp_session::Session::start(tokio::process::Command::from(f.cmd()), "test").await;
+    for _ in 0..3 {
+        let output = f
+            .cli(&["networks", "create", "--name", "lab", "--json"])
+            .await;
+        assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("Do not repeat") && stderr(&output).contains("changes list")
+        );
+        let result = session
+            .call("networks_create", serde_json::json!({"name":"lab"}))
+            .await;
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "outcome_unknown"
+        );
+        assert!(
+            result["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("changes_list")
+        );
+    }
+    session.close().await;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_key_removal_keeps_session() {
+    let f = Fixture::new();
+    let _task = f.start();
+    assert!(matches!(
+        f.admin(Admin::ConfigShow).await,
+        WireResponse::Ok(_)
+    ));
+    for serial in [999, 1] {
+        assert!(
+            !f.cli(&["key", "remove", &serial.to_string()])
+                .await
+                .status
+                .success()
+        );
+        assert!(matches!(
+            f.admin(Admin::ConfigShow).await,
+            WireResponse::Ok(_)
+        ));
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn service_signal_closes_database() {
+    use netman_core::store::{DbKey, Store};
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::fs;
+    let f = Fixture::new();
+    let config = f.dir.path().join("test-config");
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fs::copy(&f.options.paths.keys, config.join("keys.toml")).unwrap();
+    fs::copy(&f.options.paths.config, config.join("config.toml.age")).unwrap();
+    let identity = f.dir.path().join("identity");
+    use age::secrecy::ExposeSecret;
+    fs::write(&identity, f.source.identity.to_string().expose_secret()).unwrap();
+    let key = Vault::unlock(&f.options.paths, f.source.as_ref())
+        .unwrap()
+        .db_key();
+    for (index, signal) in [Signal::TERM, Signal::INT].into_iter().enumerate() {
+        let mut cmd = tokio::process::Command::from(f.cmd());
+        cmd.arg("--config-dir")
+            .arg(&config)
+            .arg("--db")
+            .arg(&f.options.db)
+            .args(["service", "run"])
+            .env("NETMAN_TEST_SOFTWARE_IDENTITY", &identity)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if f.cli(&["config", "show"]).await.status.success() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let output = f
+            .cli(&["networks", "create", "--name", "test-net", "--vlan", "42"])
+            .await;
+        assert!(output.status.success(), "{}", stderr(&output));
+        let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
+        kill_process(pid, signal).unwrap();
+        kill_process(pid, signal).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+        let copy = f.dir.path().join("copy.db");
+        fs::copy(&f.options.db, &copy).unwrap();
+        let store = Store::open(&copy, &DbKey::from_bytes(*key)).unwrap();
+        assert_eq!(
+            store
+                .change(i64::try_from(index + 1).unwrap())
+                .unwrap()
+                .unwrap()
+                .finish
+                .outcome,
+            netman_core::store::Outcome::Succeeded
+        );
+        drop(store);
+        fs::remove_file(copy).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn missing_database_does_not_recreate_history() {
+    let f = Fixture::new();
+    let task = f.start();
+    assert!(matches!(
+        f.admin(Admin::ConfigShow).await,
+        WireResponse::Ok(_)
+    ));
+    assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
+    task.await.unwrap().unwrap();
+    std::fs::remove_file(&f.options.db).unwrap();
+    let _task = f.start();
+    let output = f.cli(&["config", "show"]).await;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("database missing"));
+    assert!(!f.options.db.exists());
+}
+
+#[tokio::test]
+async fn failed_key_removal_during_change_returns_real_result() {
+    let (f, adapter, task) = write_fixture();
+    let added = f
+        .cli(&[
+            "key", "add", "--serial", "2", "--slot", "1", "--label", "spare",
+        ])
+        .await;
+    assert!(added.status.success(), "{}", stderr(&added));
+    let (entered, release) = adapter.pause_next_write();
+    let removal = async {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        // The key-list rename succeeds but the ciphertext rename fails.
+        std::fs::rename(
+            &f.options.paths.config,
+            f.dir.path().join("saved-config.age"),
+        )
+        .unwrap();
+        std::fs::create_dir(&f.options.paths.config).unwrap();
+        let output = f.cli(&["key", "remove", "2"]).await;
+        assert!(!output.status.success());
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(
+        f.cli(&["networks", "update", "Guest", "--vlan", "30"]),
+        removal
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    task.await.unwrap().unwrap();
+}

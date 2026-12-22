@@ -190,7 +190,7 @@ auth_header_secret = "otlp-auth"
 5. In one database transaction, save the outcome and update expected state.
 6. Send telemetry.
 
-Outcomes are `succeeded`, `failed` or `unknown`. `unknown` means the request may have reached the controller but no answer came, for example when the change cut the connection. A record still `pending` when the service starts is also treated as `unknown`. When the controller is next reachable, netman reads the resource back and settles an `unknown` change as succeeded or failed. It never resends one. Actions that cannot be checked stay `unknown`.
+Outcomes are `succeeded`, `failed` or `unknown`. `unknown` means the request may have reached the controller but no answer came, for example when the change cut the connection. A record still `pending` when the service starts is also treated as `unknown`. When the controller is next reachable, netman reads the resource back and settles an `unknown` change as succeeded or failed. It never resends one. Actions that cannot be checked stay `unknown`. They block further changes to the same resource during the settle delay or while the state cannot be read. After the delay and a successful read, they warn and remain unavailable for undo. A later successful change to the resource also ends the blocking. A create with no returned ID can settle by name only when every sent field matches, except secret fields unavailable in clear text, and no other create in scope owns that ID. Undo warns when the original create was matched by name.
 
 **Already as requested (my call):** a change command means "this is what I want". If the network already matches, nothing is sent. If expected state differs, it is updated and that is recorded, so a later `state apply` does not reverse what the caller just asked for. If both match, netman reports "no change" and records nothing.
 
@@ -278,7 +278,7 @@ SQLite is the permanent record. The telemetry server may expire old data, so it 
 
 ## Confirmed by the live read check
 
-Run on 2026-12-22 against a UDM Pro with Network 11.1.65, with a real YubiKey. Only reads were sent.
+Run on 2026-12-22 against a UniFi OS gateway running Network 11.1, with a real YubiKey. Only reads were sent.
 
 - One API key reads all eleven kinds, through the official API and the undocumented one. No second login is needed for reads.
 - Every network and WiFi network has an `external_id`, which links the two APIs.

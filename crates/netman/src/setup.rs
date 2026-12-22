@@ -220,20 +220,27 @@ pub async fn run_service(root: &ArgMatches) -> Result<()> {
         created.directory(dir, secure)?;
     }
     let listener = lifecycle::listener(&socket)?;
-    lifecycle::run(
-        listener,
-        Arc::new(YubiKeySource),
-        ServiceOptions {
-            paths: vault,
-            db,
-            hold_file: default_socket
-                .ok()
-                .map(|path| path.with_file_name("locked")),
-            idle: Duration::from_secs(60),
-            poll: Duration::from_millis(500),
-        },
-    )
-    .await?;
+    let options = ServiceOptions {
+        paths: vault,
+        db,
+        hold_file: default_socket
+            .ok()
+            .map(|path| path.with_file_name("locked")),
+        idle: Duration::from_secs(60),
+        poll: Duration::from_millis(500),
+    };
+    #[cfg(feature = "testing")]
+    if let Some(path) = std::env::var_os("NETMAN_TEST_SOFTWARE_IDENTITY") {
+        lifecycle::run_with_adapter(
+            listener,
+            Arc::new(SoftwareSource::load(Path::new(&path))?),
+            options,
+            Arc::new(netman_core::testing::FakeAdapter::new(vec![])),
+        )
+        .await?;
+        return Ok(());
+    }
+    lifecycle::run(listener, Arc::new(YubiKeySource), options).await?;
     Ok(())
 }
 
@@ -399,16 +406,16 @@ fn refuse_existing(paths: &[&Path], required: &[&Path]) -> Result<()> {
     if existing.is_empty() {
         return Ok(());
     }
-    let complete = required.iter().all(|path| existing.contains(path));
+    let complete = required.iter().take(2).all(|path| existing.contains(path));
     let names = existing
         .iter()
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
     let status = if complete {
-        "complete; keep the files and run the remaining setup steps, or remove the named files before retrying init"
+        "complete vault; these files hold the only copy of the secrets and history. Keep them and use netman init --units-only to install missing units"
     } else {
-        "incomplete; remove the named files before retrying init, or keep them and complete the remaining setup steps manually"
+        "incomplete vault; move the named files aside before retrying init"
     };
     Err(Error::Config(format!(
         "init files already exist: {names}; set is {status}"
@@ -471,11 +478,20 @@ struct Units {
     text: String,
 }
 
-fn install_systemd(created: &mut Created, units: Units, signals: &InitSignals) -> Result<()> {
+fn install_systemd(
+    created: &mut Created,
+    units: Units,
+    signals: &InitSignals,
+    units_only: bool,
+) -> Result<()> {
     signals.boundary()?;
-    created.unit(units.socket, SOCKET_UNIT)?;
+    if !units_only || !units.socket.try_exists().map_err(storage)? {
+        created.unit(units.socket, SOCKET_UNIT)?;
+    }
     signals.boundary()?;
-    created.unit(units.service, &units.text)?;
+    if !units_only || !units.service.try_exists().map_err(storage)? {
+        created.unit(units.service, &units.text)?;
+    }
     signals.boundary()?;
     systemctl(&["daemon-reload"])?;
     signals.boundary()?;
@@ -502,6 +518,25 @@ fn check_destinations(
     refuse_existing(&destinations, &required)
 }
 
+fn install_missing_units(
+    dir: &Path,
+    units: Units,
+    signals: &InitSignals,
+) -> Result<serde_json::Value> {
+    let mut created = Created::default();
+    let result = (|| {
+        created.directory(dir, false)?;
+        install_systemd(&mut created, units, signals, true)
+    })();
+    if let Err(mut error) = result {
+        created.rollback(&mut error);
+        return Err(error);
+    }
+    Ok(serde_json::json!({"units_installed": true}))
+}
+
+// Keep the ordered setup and rollback steps together.
+#[allow(clippy::too_many_lines)]
 pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value> {
     let signals = InitSignals::new()?;
     if root.get_one::<String>("socket").is_some() {
@@ -531,7 +566,14 @@ pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value
     if install_units {
         check_directory(unit_dir.as_deref().expect("unit directory"))?;
     }
-    check_destinations(&vault, &db, unit_paths.as_ref(), install_units)?;
+    let units_only = matches.get_flag("units-only");
+    if units_only {
+        if !vault.keys.is_file() || !vault.config.is_file() {
+            return Err(Error::Config("units-only requires both vault files".into()).into());
+        }
+    } else {
+        check_destinations(&vault, &db, unit_paths.as_ref(), install_units)?;
+    }
     signals.boundary()?;
     let plugin = plugin_dir()?;
     let units = if install_units {
@@ -551,6 +593,13 @@ pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value
     } else {
         None
     };
+    if units_only {
+        return install_missing_units(
+            unit_dir.as_deref().expect("unit directory"),
+            units.expect("units"),
+            &signals,
+        );
+    }
     let serial = value(matches, "serial", &signals)?
         .parse::<u32>()
         .map_err(|_| Error::Usage("invalid --serial".into()))?;
@@ -585,7 +634,7 @@ pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value
             .files
             .extend([(vault.keys.clone(), keys), (vault.config.clone(), config)]);
         if let Some(units) = units {
-            install_systemd(&mut created, units, &signals)?;
+            install_systemd(&mut created, units, &signals, false)?;
         }
         signals.boundary()
     })();
@@ -598,4 +647,63 @@ pub fn init(root: &ArgMatches, matches: &ArgMatches) -> Result<serde_json::Value
         "next_steps": ["netman secret set home-api-key", "netman config check"],
         "warnings": ["Only one key enrolled; there is no spare. Add a second with netman key add."]
     }))
+}
+
+#[cfg(feature = "testing")]
+struct SoftwareSource(age::x25519::Identity);
+
+#[cfg(feature = "testing")]
+impl SoftwareSource {
+    fn load(path: &Path) -> Result<Self> {
+        let text = zeroize::Zeroizing::new(fs::read_to_string(path).map_err(storage)?);
+        Ok(Self(text.trim().parse().map_err(|_| {
+            Error::Config("invalid software test identity".into())
+        })?))
+    }
+}
+
+#[cfg(feature = "testing")]
+impl netman_service::vault::Presence for SoftwareSource {
+    fn is_present(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "testing")]
+impl netman_service::vault::KeySource for SoftwareSource {
+    fn unlock(
+        &self,
+        keys: &KeyFile,
+        ciphertext: &[u8],
+    ) -> netman_core::error::Result<(
+        zeroize::Zeroizing<Vec<u8>>,
+        netman_service::keys::EnrolledKey,
+        Box<dyn netman_service::vault::Presence>,
+    )> {
+        use std::io::Read;
+        let locked = || Error::Locked("software test key unavailable".into());
+        let key = keys
+            .keys
+            .iter()
+            .find(|key| key.recipient == self.0.to_public().to_string())
+            .ok_or_else(locked)?;
+        let mut data = zeroize::Zeroizing::new(Vec::new());
+        age::Decryptor::new(ciphertext)
+            .map_err(|_| locked())?
+            .decrypt([&self.0 as &dyn age::Identity].into_iter())
+            .map_err(|_| locked())?
+            .read_to_end(&mut data)
+            .map_err(|_| locked())?;
+        Ok((data, key.clone(), Box::new(Self(self.0.clone()))))
+    }
+    fn read_slot(
+        &self,
+        _: u32,
+        _: u8,
+        _: &str,
+    ) -> netman_core::error::Result<netman_service::keys::EnrolledKey> {
+        Err(Error::Config(
+            "software test source cannot enroll hardware keys".into(),
+        ))
+    }
 }

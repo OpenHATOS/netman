@@ -77,7 +77,7 @@ fn operation(op: &Operation) -> Command {
             .arg(flag("dry-run").help("Preview changes without sending them"))
             .arg(
                 flag("force")
-                    .help("Accept connection guard risks or override an unsettled earlier change"),
+                    .help("Accept connection guard risks or override an earlier change still settling or unreadable"),
             )
             .arg(arg("reason").help("Record the reason for this change"));
     }
@@ -93,8 +93,14 @@ fn operation(op: &Operation) -> Command {
 pub fn command() -> Command {
     let mut root = Command::new("netman").subcommand_required(true);
     for (name, help) in [
-        ("config-dir", "Override the configuration directory"),
-        ("db", "Override the encrypted database path"),
+        (
+            "config-dir",
+            "Override the configuration directory (init and service run only)",
+        ),
+        (
+            "db",
+            "Override the encrypted database path (init and service run only)",
+        ),
         ("socket", "Override the service socket path"),
         ("controller", "Select a configured controller"),
     ] {
@@ -159,7 +165,12 @@ pub fn command() -> Command {
             .arg(arg("url").help("Controller URL"))
             .arg(arg("site").help("Controller site"))
             .arg(flag("tls-insecure").help("Disable TLS certificate verification"))
-            .arg(flag("no-systemd").help("Skip systemd setup")),
+            .arg(flag("no-systemd").help("Skip systemd setup"))
+            .arg(
+                flag("units-only")
+                    .conflicts_with("no-systemd")
+                    .help("Install only missing systemd units for an existing vault"),
+            ),
     )
     .subcommand(
         Command::new("service")

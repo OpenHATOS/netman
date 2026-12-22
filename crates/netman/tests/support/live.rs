@@ -75,17 +75,24 @@ enum WriteEnd {
 
 impl CallError {
     fn definitely_not_done(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "refused"
-                | "usage"
-                | "protected"
-                | "conflict"
-                | "unsettled"
-                | "locked"
-                | "socket connection failed"
-                | "socket timeout setup failed"
-        )
+        self.code.starts_with("vendor HTTP ")
+            || matches!(
+                self.code.as_str(),
+                "refused"
+                    | "usage"
+                    | "protected"
+                    | "conflict"
+                    | "unsettled"
+                    | "locked"
+                    | "lock_timeout"
+                    | "not_found"
+                    | "ambiguous"
+                    | "config"
+                    | "unsupported"
+                    | "vendor"
+                    | "socket connection failed"
+                    | "socket timeout setup failed"
+            )
     }
 }
 
@@ -134,7 +141,13 @@ pub fn socket_call(socket: &Path, tool: &str, inputs: Value, timeout: Duration) 
             message,
             ..
         } => Err(CallError {
-            code: if code == "vendor" {
+            code: if code == "usage"
+                && message == "response exceeds 4 MiB"
+                && netman_core::catalog::find(tool)
+                    .is_some_and(|op| op.class == netman_core::catalog::OpClass::Config)
+            {
+                "outcome_unknown".into()
+            } else if code == "vendor" {
                 message
                     .strip_prefix("HTTP ")
                     .and_then(|s| s.get(..3))

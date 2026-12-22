@@ -9,7 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+testing = ["netman-service/testing", "netman-core/testing", "dep:age"]
+
 [dependencies]
+age = { version = "0.13", default-features = false, features = ["legacy"], optional = true }
 anyhow = "1"
 rmcp.workspace = true
 netman-core = { path = "../netman-core" }

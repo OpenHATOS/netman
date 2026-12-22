@@ -1846,7 +1846,6 @@ dependencies = [
  "chrono",
  "getrandom 0.4.4",
  "rusqlite",
- "secrecy",
  "serde",
  "serde_json",
  "tempfile",

@@ -151,6 +151,39 @@ fn matching(actual: &Settings, requested: &Settings) -> bool {
         .iter()
         .all(|(k, v)| actual.get(k).is_some_and(|a| same(a, v)))
 }
+fn matching_create_fields(actual: &Settings, requested: &Settings, schema: &KindSchema) -> bool {
+    requested.iter().all(|(key, value)| {
+        let actual = actual.get(key);
+        if matches(schema.secret, key)
+            && actual.is_none_or(|v| {
+                v.is_null()
+                    || v.as_str().is_some_and(|s| {
+                        s.is_empty() || s == redact::REDACTED || s.chars().all(|ch| ch == '*')
+                    })
+            })
+        {
+            return true;
+        }
+        actual.is_some_and(|actual| matching_create_value(actual, value, schema))
+    })
+}
+
+fn matching_create_value(actual: &Value, requested: &Value, schema: &KindSchema) -> bool {
+    match (actual, requested) {
+        (Value::Object(actual), Value::Object(requested)) => {
+            matching_create_fields(actual, requested, schema)
+        }
+        (Value::Array(actual), Value::Array(requested)) => {
+            actual.len() == requested.len()
+                && actual
+                    .iter()
+                    .zip(requested)
+                    .all(|(a, b)| matching_create_value(a, b, schema))
+        }
+        _ => same(actual, requested),
+    }
+}
+
 fn sent_patch(c: &NewChange) -> Settings {
     c.requested
         .iter()
@@ -276,7 +309,7 @@ fn vendor_message(
         scrub(message, secrets)
     }
 }
-fn sanitized_error(
+pub(crate) fn sanitized_error(
     mut e: VendorError,
     secrets: &[String],
     short: &[String],
@@ -290,6 +323,7 @@ fn sanitized_error(
 pub struct SettleResult {
     pub settled: Vec<String>,
     pub warnings: Vec<String>,
+    nonblocking: Vec<i64>,
 }
 
 impl Engine {
@@ -321,7 +355,7 @@ impl Engine {
                 .unsettled(&self.scope.controller)
                 .is_ok_and(|rows| rows.iter().any(|row| row.new.scope == self.scope))
         {
-            let _ = tokio::time::timeout(Duration::from_millis(100), self.settle_locked()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.settle_locked()).await;
         }
     }
 
@@ -360,7 +394,40 @@ impl Engine {
                 .ok()
                 .and_then(|t| chrono::Utc::now().signed_duration_since(t).to_std().ok())
                 .is_some_and(|age| age >= self.settle_delay);
-            let Ok((outcome, after)) = self.observe(&c.new, old_enough).await else {
+            let related = self.store.related_changes(&c.new)?;
+            if related.iter().any(|later| {
+                later.id > c.id
+                    && later.finish.outcome == Outcome::Succeeded
+                    && !later.state_only
+                    && (c.new.vendor_id.is_some() && later.new.vendor_id == c.new.vendor_id
+                        || c.new.action == Action::Create
+                            && c.new.vendor_id.is_none()
+                            && later.new.name == c.new.name)
+            }) {
+                if c.finish.outcome == Outcome::Pending {
+                    self.store.finish(
+                        c.id,
+                        &Finish {
+                            outcome: Outcome::Unknown,
+                            after: None,
+                            side_effects: vec![],
+                            error: None,
+                        },
+                    )?;
+                }
+                result.nonblocking.push(c.id);
+                result.warnings.push(format!(
+                    "Earlier change {} remains unknown",
+                    format_id(c.id)
+                ));
+                continue;
+            }
+            let claimed = related
+                .iter()
+                .filter(|other| other.id != c.id && other.new.action == Action::Create)
+                .filter_map(|other| other.new.vendor_id.clone())
+                .collect::<Vec<_>>();
+            let Ok((outcome, after)) = self.observe(&c.new, old_enough, &claimed).await else {
                 result.warnings.push(format!(
                     "Could not read unsettled change {}",
                     format_id(c.id)
@@ -368,6 +435,13 @@ impl Engine {
                 continue;
             };
             if outcome == Outcome::Unknown {
+                if old_enough {
+                    result.nonblocking.push(c.id);
+                    result.warnings.push(format!(
+                        "Earlier change {} remains unknown",
+                        format_id(c.id)
+                    ));
+                }
                 if c.finish.outcome == Outcome::Pending {
                     self.store.finish(
                         c.id,
@@ -402,6 +476,7 @@ impl Engine {
         &self,
         c: &NewChange,
         allow_failed: bool,
+        claimed: &[String],
     ) -> std::result::Result<(Outcome, Option<Resource>), VendorError> {
         let patch = sent_patch(c);
         let (success, failed, after) = if c.action == Action::Create && c.vendor_id.is_none() {
@@ -412,10 +487,11 @@ impl Engine {
                 .into_iter()
                 .filter(|r| r.name == c.name && !c.existing_ids.contains(&r.id));
             let first = found.next();
-            let confirmed = first
-                .as_ref()
-                .is_some_and(|resource| self.adapter.has_create_id(resource))
-                && found.next().is_none();
+            let confirmed = first.as_ref().is_some_and(|resource| {
+                self.adapter.has_create_id(resource)
+                    && !claimed.contains(&resource.id)
+                    && matching_create_fields(&resource.settings, &patch, self.schema(c.kind))
+            }) && found.next().is_none();
             (
                 confirmed,
                 first.is_none(),
@@ -513,11 +589,12 @@ impl Engine {
         };
         let schema = self.schema(i.kind);
         clean_settings(&mut i.patch, schema)?;
-        let mut warnings = if o.dry_run {
-            vec![]
+        let settled = if o.dry_run {
+            SettleResult::default()
         } else {
-            self.settle_locked().await?.warnings
+            self.settle_locked().await?
         };
+        let mut warnings = settled.warnings;
         // Recheck history under the same lock as the live read and send.
         let undo = i.undoes.map(|id| self.undo_record(id)).transpose()?;
         if let Some(c) = &undo {
@@ -546,7 +623,7 @@ impl Engine {
                         old.new.vendor_id.as_deref() == Some(target.id.as_str())
                     }) || ((i.action == Action::Create || old.new.action == Action::Create)
                         && name == Some(old.new.name.as_str()));
-                if same_target {
+                if same_target && !settled.nonblocking.contains(&old.id) {
                     let change_id = format_id(old.id);
                     if !o.force {
                         return Err(Error::Unsettled { change_id });
@@ -611,7 +688,7 @@ impl Engine {
                         e,
                         &secrets,
                         &short,
-                        target.official.is_none() && self.adapter.expects_official_detail(target),
+                        self.adapter.expects_official_detail(target),
                     )
                 })?
                 .map(|r| clean_resource(r, schema));
@@ -666,7 +743,21 @@ impl Engine {
             &mut secrets,
             false,
         );
+        collect_secrets(
+            &Value::Object(live.clone()),
+            schema,
+            false,
+            &mut short,
+            true,
+        );
         if let Some(official) = before.as_ref().and_then(|r| r.official.as_ref()) {
+            collect_secrets(
+                &Value::Object(official.clone()),
+                schema,
+                false,
+                &mut short,
+                true,
+            );
             collect_secrets(
                 &Value::Object(official.clone()),
                 schema,
@@ -763,13 +854,13 @@ impl Engine {
             GuardFinding::Safe => {}
             GuardFinding::Protected(reason) => {
                 return Err(Error::Protected {
-                    reason: vendor_message(reason, &secrets, &short, detail_missing),
+                    reason: vendor_message(reason, &secrets, &short, false),
                 });
             }
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
                     .into_iter()
-                    .map(|r| vendor_message(r, &secrets, &short, detail_missing))
+                    .map(|r| vendor_message(r, &secrets, &short, false))
                     .collect();
                 if !o.force && !o.dry_run {
                     return Err(Error::Refused { reasons });
@@ -779,7 +870,7 @@ impl Engine {
             GuardFinding::PathUnknown(reason) => {
                 result
                     .warnings
-                    .push(vendor_message(reason, &secrets, &short, detail_missing));
+                    .push(vendor_message(reason, &secrets, &short, false));
             }
         }
         if o.dry_run {
@@ -801,6 +892,16 @@ impl Engine {
         let _sending = self.drain.begin_send()?;
         #[cfg(test)]
         self.drain.wait_send_pause(true).await;
+        let claimed = if c.action == Action::Create {
+            self.store
+                .related_changes(&c)?
+                .into_iter()
+                .filter(|other| other.new.action == Action::Create)
+                .filter_map(|other| other.new.vendor_id)
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
         let id = self.store.insert_pending(&c)?;
         let sent = match c.action {
             Action::Create => self.adapter.create(c.kind, &c.requested).await.map(Some),
@@ -876,7 +977,7 @@ impl Engine {
                     return Err(Error::Vendor(error));
                 }
                 let (outcome, after) = self
-                    .observe(&c, false)
+                    .observe(&c, false, &claimed)
                     .await
                     .unwrap_or((Outcome::Unknown, None));
                 if outcome != Outcome::Succeeded {

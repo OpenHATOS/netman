@@ -83,7 +83,7 @@ fn init_refuses_existing_files() {
     assert!(
         stderr(&output).contains("keys.toml")
             && stderr(&output).contains("incomplete")
-            && stderr(&output).contains("remove")
+            && stderr(&output).contains("move")
     );
 }
 
@@ -622,4 +622,33 @@ fn service_refused_folder_leaves_no_socket() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("local setup operation failed"));
     assert!(!socket.exists());
+}
+
+#[test]
+fn existing_vault_installs_only_missing_units() {
+    let f = Fixture::new();
+    let config = f.dir.path().join("netman");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("keys.toml"), "existing keys").unwrap();
+    fs::write(config.join("config.toml.age"), "existing vault").unwrap();
+    let result = f.init();
+    let message = stderr(&result);
+    assert!(message.contains("only copy") && message.contains("--units-only"));
+    assert!(!message.contains("remove"));
+    successful_plugin(&f.dir.path().join("age-plugin-yubikey"));
+    f.stub("systemctl", "#!/bin/sh\nexit 0\n");
+    let units = f.dir.path().join("systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join("netman.socket"), "existing socket unit").unwrap();
+    let output = f.cmd().args(["init", "--units-only"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(units.join("netman.socket")).unwrap(),
+        "existing socket unit"
+    );
+    assert!(units.join("netman.service").exists());
+    assert_eq!(
+        fs::read_to_string(config.join("config.toml.age")).unwrap(),
+        "existing vault"
+    );
 }

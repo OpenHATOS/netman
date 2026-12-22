@@ -17,7 +17,7 @@ const BASE: KindSchema = KindSchema {
     ],
     secret: netman_core::redact::SECRET_KEYS,
     volatile: &[],
-    harmless: &[],
+    harmless: &["name"],
 };
 macro_rules! live_schema {
     ($($extra:literal),* $(,)?) => {

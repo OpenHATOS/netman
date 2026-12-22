@@ -121,9 +121,9 @@ fn validate(patch: &Settings) -> Result<()> {
                 return Err(usage(key));
             }
         }
-        if start.zip(stop).is_some_and(|(a, b)| a > b) {
-            return Err(usage("dhcp_start exceeds dhcp_stop"));
-        }
+    }
+    if start.zip(stop).is_some_and(|(a, b)| a > b) {
+        return Err(usage("dhcp_start exceeds dhcp_stop"));
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ Netman is a Rust command-line tool and MCP server for managing network devices, 
 With Rust 1.94 or newer, install from the repository.
 
 ```sh
-cargo install --path crates/netman
+cargo install --locked --path crates/netman
 ```
 
 Install `age-plugin-yubikey` and have a YubiKey with a suitable PIV slot. For unattended operation the slot must use PIN and touch policies of `never`. Choose an empty slot; `netman init` will tell you how to generate one if needed. For example, after confirming slot 1 is empty on your own key (the serial and address below are invented):
@@ -34,11 +34,13 @@ Back up `keys.toml`, `config.toml.age` and `netman.db` together. Stop the socket
 
 `netman key remove 12345678` removes an enrolled key and rotates the database key. Old copies remain readable by a removed key. If a YubiKey is lost, replace the UniFi API key on the controller and store the replacement in netman.
 
+To restore, stop both units, move any existing files aside, restore all three files to their original paths, and use `netman init --units-only` if units are missing. Start the socket again with `systemctl --user start netman.socket`.
+
 ### API key and access
 
 If your API key is currently in sops, move it directly into netman using stdin (for example, `sops --decrypt --extract '["unifi_api_key"]' secrets.yaml | netman secret set home-api-key`) or `netman secret set home-api-key --from-env UNIFI_API_KEY`. Verify with `netman config check`, remove the old copy from sops, and rotate the controller key if older copies remain accessible. Avoid storing secrets in the TOML configuration or command arguments.
 
-The YubiKey protects configuration and history at rest. When its key is removed, the service finishes in-flight work, clears secrets and exits. Subsequent commands report that it is locked. With PIN and touch disabled, any program running as your user while the key is plugged in can use the socket or decrypt the configuration itself. Agents can change networks without asking, by your choice when granting them access. Changes are logged and successful network changes can be undone, subject to conflicts and guard checks.
+The YubiKey protects configuration and history at rest. When its key is removed, the service allows up to 60 seconds for in-flight work, clears secrets and exits. Interrupted changes are settled on the next start. Subsequent commands report that it is locked. With PIN and touch disabled, any program running as your user while the key is plugged in can use the socket or decrypt the configuration itself. Agents can change networks without asking, by your choice when granting them access. Changes are logged and successful network changes can be undone, subject to conflicts and guard checks.
 
 ## CLI
 
@@ -55,7 +57,7 @@ netman undo chg_0001 --dry-run
 
 Use `--help` for the full command list. `--controller` selects a configured controller. Use `--set KEY=VALUE` or `--json-settings FILE` for vendor-specific settings. `--actor` or `NETMAN_ACTOR` labels your changes.
 
-The connection guard checks VLAN and subnet conflicts and whether a change could disrupt the service's path to the controller, including its network, client and uplink devices. It refuses risky changes, including when the path is unclear. `--force` overrides that refusal and can disconnect you. It also overrides an unsettled earlier change. WAN, VPN and system networks cannot be changed. The default network can be edited but cannot be deleted. Other networks may have edit or delete protection. The guard is best effort and cannot predict every interaction. `--dry-run` previews the change without sending it.
+The connection guard checks VLAN and subnet conflicts and whether a change could disrupt the service's path to the controller, including its network, client and uplink devices. It refuses risky changes, including deletes and non-harmless updates when the path is unclear. A create with a subnet and an unknown path gives a warning, and a new subnet containing this computer’s or the console’s address is risky. `--force` overrides that refusal and can disconnect you. It also overrides an earlier change still settling or whose state cannot be read. After the settle delay, a successful read that leaves the outcome unknown produces a warning. WAN, VPN and system networks cannot be changed. The default network can be edited but cannot be deleted. Other networks may have edit or delete protection. The guard is best effort and cannot predict every interaction. `--dry-run` previews the change without sending it.
 
 Undo creates a new logged change, restores altered fields, and recreates a deleted network with a new vendor ID. If fields have changed since the original write, undo refuses the conflict unless `--overwrite` is provided. A write with an unknown outcome must be checked in the change log before retrying.
 
@@ -71,7 +73,7 @@ Register the installed executable in your MCP client as a stdio server, for exam
 }
 ```
 
-The server uses the same private socket, guard and change history as the CLI. Use an absolute executable path if your client does not inherit your PATH.
+The server uses the same private socket, guard and change history as the CLI. Use an absolute executable path if your client does not inherit your PATH. If the client does not inherit `XDG_RUNTIME_DIR`, supply it in the server environment or pass `--socket` with the socket path. If repeated startup failures disable the socket, restart it after fixing the cause.
 
 ## Files
 
@@ -82,6 +84,6 @@ The server uses the same private socket, guard and change history as the CLI. Us
 | Encrypted history | `~/.local/share/netman/netman.db` |
 | Private service socket | `$XDG_RUNTIME_DIR/netman/netman.sock` |
 
-`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the config and data directories. The global `--config-dir`, `--db` and `--socket` flags override the config directory, database file and service socket respectively. `netman lock` and `netman unlock` control service access.
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the config and data directories. The global `--config-dir` and `--db` flags override the config directory and database file for init and service run only. `--socket` overrides the service socket. `netman lock` and `netman unlock` control service access.
 
 See the [design specification](docs/superpowers/specs/2026-12-21-netman-design.md) for details.

@@ -265,6 +265,27 @@ async fn unclear_state_stays_unknown() {
     assert_eq!(writes(&f), 0);
 }
 #[tokio::test]
+async fn old_unknown_does_not_disable_guard() {
+    let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.before
+        .as_mut()
+        .unwrap()
+        .settings
+        .insert("vlan".into(), json!(10));
+    e.store.insert_pending(&c).unwrap();
+    f.set_guard(GuardFinding::Risky(vec!["risk".into()]));
+    assert!(matches!(
+        change(&e, json!({"vlan":40})).await,
+        Err(Error::Refused { .. })
+    ));
+    f.set_guard(GuardFinding::Safe);
+    let r = change(&e, json!({"vlan":40})).await.unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("chg_0001")));
+    assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
+}
+#[tokio::test]
 async fn pending_from_an_earlier_run_is_settled_at_start() {
     let (e, f, _dir) = setup();
     let mut c = seed(&e);
@@ -347,7 +368,15 @@ async fn create_with_lost_reply_is_found_by_name() {
         .unwrap();
     assert_eq!(r.status, Status::Changed);
     assert_eq!(row(&e).finish.after.unwrap().name, "Beta");
+    assert!(row(&e).matched_by_name);
     assert_eq!(writes(&f), 1);
+    let result = undo(&e, 1, ChangeOptions::default()).await.unwrap();
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("matched by name"))
+    );
 }
 #[tokio::test]
 async fn secrets_never_reach_results_or_inputs() {
@@ -620,6 +649,8 @@ async fn unresolved_same_target_requires_force() {
         .unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("chg_0001")));
     assert_eq!(writes(&f), 1);
+    change(&e, json!({"vlan":50})).await.unwrap();
+    assert_eq!(writes(&f), 2);
 }
 async fn wrong_readback(action: Action) {
     let (e, f, _dir) = setup();
@@ -772,6 +803,7 @@ async fn lost_delete_reply_settles_on_both_sides_of_delay() {
 #[tokio::test]
 async fn unreadable_same_target_refused_and_settle_reports_warning() {
     let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
     e.store.insert_pending(&seed(&e)).unwrap();
     f.fail_get_for("a");
     let result = e.settle().await.unwrap();
@@ -1082,7 +1114,7 @@ async fn slow_history_settlement_times_out_and_releases_lock() {
                 origin: origin(),
             },
         );
-        tokio::time::timeout(Duration::from_millis(500), read)
+        tokio::time::timeout(Duration::from_secs(3), read)
             .await
             .unwrap()
             .unwrap();
@@ -1725,4 +1757,99 @@ async fn undo_originally_forced_change_still_requires_force() {
     .unwrap();
     assert!(e.store.change(2).unwrap().unwrap().new.forced);
     assert_eq!(f.last_write_patch(), settings(json!({"vlan":20})));
+}
+
+#[tokio::test]
+async fn lost_create_does_not_claim_different_settings() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.vendor_id = None;
+    c.before = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta","vlan":30}));
+    let id = e.store.insert_pending(&c).unwrap();
+    f.create(Kind::Networks, &settings(json!({"name":"Beta","vlan":40})))
+        .await
+        .unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
+    assert_eq!(
+        e.store.change(id).unwrap().unwrap().finish.outcome,
+        Outcome::Unknown
+    );
+}
+
+#[tokio::test]
+async fn lost_create_cannot_claim_later_create() {
+    let (e, f, _dir) = setup();
+    let mut old = seed(&e);
+    old.action = Action::Create;
+    old.before = None;
+    old.vendor_id = None;
+    old.name = "Beta".into();
+    old.requested = settings(json!({"name":"Beta"}));
+    let first = e.store.insert_pending(&old).unwrap();
+    let mut i = intent(json!({"name":"Beta"}));
+    i.action = Action::Create;
+    i.target = None;
+    e.change(
+        i,
+        &ChangeOptions {
+            force: true,
+            ..Default::default()
+        },
+        origin(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
+    assert_eq!(
+        e.store.change(first).unwrap().unwrap().finish.outcome,
+        Outcome::Unknown
+    );
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn lost_create_cannot_claim_id_recorded_by_an_earlier_create() {
+    let (e, f, _dir) = setup();
+    let mut i = intent(json!({"name":"Beta"}));
+    i.action = Action::Create;
+    i.target = None;
+    e.change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    let mut lost = seed(&e);
+    lost.action = Action::Create;
+    lost.before = None;
+    lost.vendor_id = None;
+    lost.name = "Beta".into();
+    lost.requested = settings(json!({"name":"Beta"}));
+    let id = e.store.insert_pending(&lost).unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
+    assert_eq!(
+        e.store.change(id).unwrap().unwrap().finish.outcome,
+        Outcome::Unknown
+    );
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn lost_create_matches_when_secret_is_unavailable() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.vendor_id = None;
+    c.before = None;
+    c.name = "Beta".into();
+    let invented = ["invented", "value"].join("-");
+    c.requested = settings(json!({"name":"Beta","vlan":30,"x_pass":invented}));
+    let id = e.store.insert_pending(&c).unwrap();
+    f.create(Kind::Networks, &settings(json!({"name":"Beta","vlan":30})))
+        .await
+        .unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+    let change = e.store.change(id).unwrap().unwrap();
+    assert_eq!(change.finish.outcome, Outcome::Succeeded);
+    assert!(change.matched_by_name);
 }

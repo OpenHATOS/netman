@@ -1,6 +1,6 @@
 use crate::vault::Vault;
 use netman_core::{
-    error::Result,
+    error::{Error, Result},
     store::{DbKey, Store},
 };
 use std::path::Path;
@@ -9,7 +9,25 @@ use std::path::Path;
 /// # Errors
 /// Returns an error if opening, rekeying or saving the vault fails.
 pub fn open(vault: &mut Vault, path: &Path) -> Result<Store> {
-    match Store::open(path, &DbKey::from_bytes(*vault.db_key())) {
+    if !path.exists() {
+        match vault.database_created() {
+            Some(true) => {
+                return Err(Error::Storage(format!(
+                    "database missing: {}; restore the history from backup",
+                    path.display()
+                )));
+            }
+            None => {
+                vault.warn_missing_database();
+                eprintln!(
+                    "Warning: database missing at {}; vault predates database tracking",
+                    path.display()
+                );
+            }
+            Some(false) => {}
+        }
+    }
+    let store = match Store::open(path, &DbKey::from_bytes(*vault.db_key())) {
         Ok(store) => {
             finish_pending(vault, &store)?;
             Ok(store)
@@ -23,7 +41,9 @@ pub fn open(vault: &mut Vault, path: &Path) -> Result<Store> {
             finish_pending(vault, &store)?;
             Ok(store)
         }
-    }
+    }?;
+    vault.mark_database_created()?;
+    Ok(store)
 }
 
 /// Complete pending database key changes after a vault save.
@@ -41,6 +61,7 @@ pub fn finish_pending(vault: &mut Vault, store: &Store) -> Result<()> {
 /// # Errors
 /// Returns an error if removal, rekeying or saving the vault fails.
 pub fn remove_key(vault: &mut Vault, store: &Store, serial: u32) -> Result<()> {
+    vault.begin_key_removal();
     finish_pending(vault, store)?;
     vault.remove_key(serial)?;
     finish_pending(vault, store)

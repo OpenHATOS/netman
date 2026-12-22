@@ -66,7 +66,7 @@ fn reply_for(result: Result<Value>, interface: Interface) -> WireResponse {
                     ))
                 }
                 Error::Unsettled { change_id } => Some(format!(
-                    "Wait about 10 seconds, check the earlier change with {}, then decide.",
+                    "Wait about 10 seconds and check the earlier change with {}. A successful read after the delay allows further changes with a warning if the outcome remains unknown.",
                     show(change_id)
                 )),
                 Error::Protected { .. } => Some(match interface {
@@ -153,7 +153,6 @@ pub(crate) struct State {
     session_gate: Arc<AsyncMutex<()>>,
     pub presence: Mutex<Option<Arc<dyn Presence>>>,
     pub closing: watch::Sender<bool>,
-    failed: watch::Sender<bool>,
     pub active: AtomicUsize,
     pub unlocked: AtomicBool,
     pub last_request: Mutex<tokio::time::Instant>,
@@ -185,7 +184,6 @@ impl State {
             session_gate: Arc::new(AsyncMutex::new(())),
             presence: Mutex::new(None),
             closing: watch::channel(false).0,
-            failed: watch::channel(false).0,
             active: AtomicUsize::new(0),
             unlocked: AtomicBool::new(false),
             last_request: Mutex::new(tokio::time::Instant::now()),
@@ -257,7 +255,6 @@ impl State {
     }
 
     fn fail(&self) {
-        self.failed.send_replace(true);
         self.close();
     }
     fn check(&self) -> Result<()> {
@@ -415,8 +412,10 @@ impl State {
             let mut enrolled = keys.keys.len();
             if let Some(vault) = vault {
                 enrolled = enrolled.saturating_sub(vault.ignored_keys().len());
+                if vault.database_warning() { warnings.push("database was missing; vault predates database tracking".into()); }
                 warnings.extend(vault.ignored_keys().iter().map(|key| format!("ignored key: {}", key.label)));
             }
+            if !self.options.db.exists() { warnings.push(format!("database missing: {}", self.options.db.display())); }
             if enrolled == 1 { warnings.push("only one enrolled key".into()); }
             json!({"unlocked":vault.is_some(), "key":vault.map(|v| &v.unlocked_by().label), "enrolled_keys":enrolled, "warnings":warnings})
         });
@@ -461,9 +460,9 @@ impl State {
             Admin::KeyRemove { serial } => {
                 let in_use = serial == s.vault.unlocked_by().serial;
                 let result = database::remove_key(&mut s.vault, &s.store, serial);
-                if result.is_err() {
+                if result.is_err() && s.vault.key_removal_touched() {
                     self.fail();
-                } else if in_use {
+                } else if result.is_ok() && in_use {
                     self.close();
                 }
                 result?;
@@ -730,13 +729,18 @@ async fn dispatch(
                     with_session(state.clone(), move |state| state.engine(Some(&controller)))
                         .await?;
                 secrets.extend(engine.secrets.iter().cloned());
-                let mut failed = state.failed.subscribe();
                 state.check()?;
-                tokio::select! {
-                    biased;
-                    _ = failed.wait_for(|v| *v) => Err(locked()),
-                    result = execute(&state, engine, op, Request { inputs, options, origin }) => result,
-                }
+                execute(
+                    &state,
+                    engine,
+                    op,
+                    Request {
+                        inputs,
+                        options,
+                        origin,
+                    },
+                )
+                .await
             } else {
                 state.check()?;
                 tokio::select! {
@@ -825,8 +829,9 @@ pub(crate) async fn connection(mut stream: UnixStream, state: Arc<State>) {
                         return;
                     }
                 } else {
+                    let written = write_reply(reader.get_mut(), response).await;
                     drop(active);
-                    if write_reply(reader.get_mut(), response).await.is_err() {
+                    if written.is_err() {
                         return;
                     }
                 }
