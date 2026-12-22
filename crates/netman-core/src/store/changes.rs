@@ -219,6 +219,12 @@ fn list(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec
     })
     .collect()
 }
+pub(super) const UNDONE_IDS_SQL: &str =
+    "SELECT DISTINCT json_extract(record, '$.new.undoes') FROM changes
+    WHERE controller=?1 AND outcome='succeeded'
+      AND json_extract(record, '$.new.scope.site')=?2
+      AND json_extract(record, '$.new.undoes') IN (SELECT value FROM json_each(?3))";
+
 impl Store {
     /// Persist a pending change.
     /// # Errors
@@ -323,6 +329,22 @@ impl Store {
             )
             .optional()
             .map_err(storage)
+    }
+
+    pub(crate) fn undone_ids(
+        &self,
+        scope: &Scope,
+        ids: &[i64],
+    ) -> Result<std::collections::HashSet<i64>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(UNDONE_IDS_SQL).map_err(storage)?;
+        let rows = stmt
+            .query_map(
+                params![scope.controller, scope.site, encode(&ids)?],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        rows.map(|row| row.map_err(storage)).collect()
     }
 
     /// Read a change by ID.

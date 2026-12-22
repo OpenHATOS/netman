@@ -122,6 +122,11 @@ pub(crate) struct State {
     pub adapter: Option<Arc<netman_core::testing::FakeAdapter>>,
 }
 
+fn register_drain(engines: &mut Vec<Arc<ChangeDrain>>, drain: Arc<ChangeDrain>) {
+    engines.retain(|entry| Arc::strong_count(entry) > 1 || entry.has_running_tasks());
+    engines.push(drain);
+}
+
 impl State {
     pub fn new(options: ServiceOptions, source: Arc<dyn KeySource>) -> Self {
         Self {
@@ -481,8 +486,7 @@ impl State {
         {
             let mut engines = self.drain_engines.lock().unwrap();
             self.check()?;
-            engines.retain(|drain| Arc::strong_count(drain) > 1 || drain.has_running_tasks());
-            engines.push(engine.drain_handle());
+            register_drain(&mut engines, engine.drain_handle());
         }
         session.engines.insert(name.into(), engine.clone());
         Ok(Execution {
@@ -915,6 +919,74 @@ fn redact_text(text: &mut String, secrets: &[SecretString]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn drain_registry_prunes_gone_engines_and_retains_active_changes() {
+        use netman_core::{
+            engine::ChangeOptions,
+            model::Kind,
+            pipeline::Intent,
+            store::{Action, DbKey, Interface},
+            testing::{FakeAdapter, test_change},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(&dir.path().join("db"), &DbKey::from_bytes([4; 32])).unwrap());
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        let scope = Scope {
+            controller: "fixture".into(),
+            site: "fixture".into(),
+        };
+        let make_engine = || Engine::new(scope.clone(), fake.clone(), store.clone());
+        let obsolete = make_engine();
+        let active = make_engine();
+        let mut drains = vec![obsolete.drain_handle(), active.drain_handle()];
+        let old = Arc::downgrade(&drains[0]);
+        let running = Arc::downgrade(&drains[1]);
+        drop(obsolete);
+        let (entered, release) = fake.pause_next_write();
+        let task = tokio::spawn(async move {
+            test_change(
+                &active,
+                Intent {
+                    operation: "test_create".into(),
+                    action: Action::Create,
+                    kind: Kind::Networks,
+                    target: None,
+                    patch: json!({"name":"fixture"}).as_object().unwrap().clone(),
+                    inputs: json!({}),
+                    undoes: None,
+                },
+                &ChangeOptions::default(),
+                Origin {
+                    interface: Interface::Cli,
+                    os_user: "tester".into(),
+                    pid: 1,
+                    client: None,
+                    actor: None,
+                    reason: None,
+                },
+            )
+            .await
+        });
+        entered.notified().await;
+        task.abort();
+        let _ = task.await;
+        let replacement = make_engine();
+        register_drain(&mut drains, replacement.drain_handle());
+        assert!(old.upgrade().is_none());
+        let running = running.upgrade().unwrap();
+        assert!(running.has_running_tasks());
+        assert_eq!(drains.len(), 2);
+        release.notify_one();
+        running.stop_accepting();
+        running.join_tasks().await;
+        drop(running);
+        let next = make_engine();
+        register_drain(&mut drains, next.drain_handle());
+        assert_eq!(drains.len(), 2);
+        assert!(Arc::ptr_eq(&drains[0], &replacement.drain_handle()));
+    }
 
     #[test]
     fn redaction_prefers_longest_and_does_not_rescan_marker() {

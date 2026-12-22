@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     diff::FieldChange,
+    engine::ChangeOptions,
     model::{Kind, Resource, Settings},
 };
 use serde_json::{Value, json};
@@ -480,4 +481,156 @@ fn origin_keeps_the_process_id() {
     let mut legacy = serde_json::to_value(&c.origin).unwrap();
     legacy.as_object_mut().unwrap().remove("pid");
     assert_eq!(serde_json::from_value::<Origin>(legacy).unwrap().pid, 0);
+}
+
+#[tokio::test]
+async fn undo_invalid_state_only_delete_is_usage_error() {
+    let (_dir, store) = setup();
+    let id = store
+        .record_state_only(&change(), &settings(json!({"vlan":20})))
+        .unwrap();
+    let mut row = store.change(id).unwrap().unwrap();
+    row.new.action = Action::Delete;
+    row.new.vendor_id = None;
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE changes SET record=?1 WHERE id=?2",
+            rusqlite::params![encode(&row).unwrap(), id],
+        )
+        .unwrap();
+    let scope = row.new.scope;
+    let engine = crate::engine::Engine::new(
+        scope,
+        std::sync::Arc::new(crate::testing::FakeAdapter::new(vec![])),
+        std::sync::Arc::new(store),
+    );
+    let output = engine
+        .execute(
+            crate::catalog::find("changes_show").unwrap(),
+            crate::engine::Request {
+                inputs: settings(json!({"target":format_id(id)})),
+                options: ChangeOptions::default(),
+                origin: change().origin,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["undoable"], false);
+    assert!(matches!(
+        engine
+            .undo(id, &ChangeOptions::default(), change().origin)
+            .await,
+        Err(Error::Usage(_))
+    ));
+}
+
+#[tokio::test]
+async fn undo_history_lookup_uses_index_after_reopening_large_database() {
+    let (dir, store) = setup();
+    let mut c = change();
+    for _ in 0..2_000 {
+        store
+            .record_state_only(&c, &settings(json!({"vlan":20})))
+            .unwrap();
+    }
+    c.undoes = Some(2_000);
+    store
+        .record_state_only(&c, &settings(json!({"vlan":30})))
+        .unwrap();
+    // Simulate an existing schema without the new index.
+    store
+        .lock()
+        .unwrap()
+        .execute("DROP INDEX IF EXISTS changes_undo_lookup", [])
+        .unwrap();
+    drop(store);
+    let store = Store::open(&dir.path().join("db"), &DbKey::from_bytes([1; 32])).unwrap();
+    {
+        let conn = store.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", changes::UNDONE_IDS_SQL))
+            .unwrap();
+        let details = stmt
+            .query_map(
+                rusqlite::params![c.scope.controller, c.scope.site, "[1999,2000]"],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("SEARCH changes") && d.contains("changes_undo_lookup")),
+            "{details:?}"
+        );
+    }
+    assert_eq!(
+        store.undone_ids(&c.scope, &[1999, 2000]).unwrap(),
+        std::collections::HashSet::from([2000])
+    );
+    let engine = crate::engine::Engine::new(
+        c.scope.clone(),
+        std::sync::Arc::new(crate::testing::FakeAdapter::new(vec![])),
+        std::sync::Arc::new(store),
+    );
+    let output = engine
+        .execute(
+            crate::catalog::find("changes_list").unwrap(),
+            crate::engine::Request {
+                inputs: Settings::new(),
+                options: ChangeOptions::default(),
+                origin: c.origin,
+            },
+        )
+        .await
+        .unwrap();
+    let items = output["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[1]["id"], 2000);
+    assert_eq!(items[1]["undoable"], false);
+    assert_eq!(items[2]["undoable"], true);
+}
+
+#[tokio::test]
+async fn undo_legacy_create_with_readback_only_warns_about_side_effects() {
+    let (_dir, store) = setup();
+    let mut c = change();
+    c.action = Action::Create;
+    c.before = None;
+    let after = resource("a", json!({"vlan":30}));
+    let id = success(&store, &c, Some(after.clone()), vec![]);
+    let mut row = store.change(id).unwrap().unwrap();
+    row.settled_late = None;
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE changes SET record=?1 WHERE id=?2",
+            rusqlite::params![encode(&row).unwrap(), id],
+        )
+        .unwrap();
+    let engine = crate::engine::Engine::new(
+        c.scope,
+        std::sync::Arc::new(crate::testing::FakeAdapter::new(vec![after])),
+        std::sync::Arc::new(store),
+    );
+    let result = engine
+        .undo(id, &ChangeOptions::default(), c.origin)
+        .await
+        .unwrap();
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("side effects"))
+    );
+    assert!(
+        !result
+            .warnings
+            .iter()
+            .any(|w| w.contains("Read-back unavailable"))
+    );
 }

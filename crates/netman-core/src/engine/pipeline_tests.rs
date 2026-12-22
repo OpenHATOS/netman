@@ -1306,9 +1306,18 @@ async fn undo_conflict_is_checked_after_waiting_for_change_lock() {
     let worker = e.clone();
     let later = tokio::spawn(async move { change(&worker, json!({"vlan":40})).await });
     entered.notified().await;
+    let waiting = e.drain.watch_lock_wait();
+    let calls = f.calls.lock().unwrap().len();
     let worker = e.clone();
     let undoer = tokio::spawn(async move { undo(&worker, 1, ChangeOptions::default()).await });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(2), waiting.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.calls.lock().unwrap().len(),
+        calls,
+        "undo read the adapter before acquiring the change lock"
+    );
     release.notify_one();
     later.await.unwrap().unwrap();
     assert!(matches!(undoer.await.unwrap(),Err(Error::Conflict{fields}) if fields == ["vlan"]));
@@ -1484,4 +1493,206 @@ async fn undo_skips_redacted_values() {
     assert!(result.warnings.iter().any(|w| w.contains("secret")));
     assert_eq!(f.last_write_patch(), settings(json!({"vlan":20})));
     assert!(!json!(result).to_string().contains(secret));
+}
+
+#[tokio::test]
+async fn undo_redacted_prior_conflicts_without_leaking_values() {
+    let (e, f, _dir) = setup();
+    let sent = "invented-sent-value";
+    let current = "invented-current-value";
+    f.replace_settings(
+        "a",
+        settings(json!({"secret":crate::redact::REDACTED,"vlan":20})),
+    );
+    change(&e, json!({"secret":sent,"vlan":30})).await.unwrap();
+    f.replace_settings("a", settings(json!({"secret":current,"vlan":30})));
+    let err = undo(&e, 1, ChangeOptions::default()).await.unwrap_err();
+    assert_eq!(err.details(), json!({"fields":["secret"]}));
+    for value in [sent, current] {
+        assert!(!err.to_string().contains(value));
+        assert!(!err.details().to_string().contains(value));
+    }
+    assert_eq!(writes(&f), 1);
+    let result = undo(
+        &e,
+        1,
+        ChangeOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.last_write_patch(), settings(json!({"vlan":20})));
+    assert!(result.warnings.iter().any(|w| w.contains("secret")));
+    for value in [sent, current] {
+        assert!(!json!(&result).to_string().contains(value));
+    }
+}
+
+#[tokio::test]
+async fn undo_redacted_expected_prior_conflicts() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.requested = Settings::new();
+    e.store
+        .record_state_only(
+            &c,
+            &settings(json!({"secret":crate::redact::REDACTED,"vlan":20})),
+        )
+        .unwrap();
+    let sent = "invented-expected-value";
+    let current = "invented-later-value";
+    let id = e
+        .store
+        .record_state_only(&c, &settings(json!({"secret":sent,"vlan":30})))
+        .unwrap();
+    e.store
+        .record_state_only(&c, &settings(json!({"secret":current,"vlan":30})))
+        .unwrap();
+    let err = undo(&e, id, ChangeOptions::default()).await.unwrap_err();
+    assert_eq!(err.details(), json!({"fields":["secret"]}));
+    assert_eq!(writes(&f), 0);
+    let r = undo(
+        &e,
+        id,
+        ChangeOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("secret")));
+    assert_eq!(
+        e.store
+            .expected(&e.scope, Kind::Networks, "a")
+            .unwrap()
+            .unwrap()
+            .settings
+            .unwrap(),
+        settings(json!({"secret":current,"vlan":20}))
+    );
+    assert!(!json!(&r).to_string().contains(current));
+}
+
+#[tokio::test]
+async fn undo_create_without_readback_conflicts_on_writable_extras() {
+    let (e, f, _dir) = setup();
+    f.offline_after_write();
+    let mut create = intent(json!({"name":"Created"}));
+    create.action = Action::Create;
+    create.target = None;
+    e.change(create, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    f.go_online();
+    let created = row(&e);
+    assert!(created.finish.after.is_none());
+    let id = created.new.vendor_id.unwrap();
+    f.replace_settings(
+        &id,
+        settings(json!({"name":"Created","vlan":30,"id":id,"stat_rx":1})),
+    );
+    assert!(
+        matches!(undo(&e,1,ChangeOptions::default()).await,Err(Error::Conflict{fields}) if fields==["vlan"])
+    );
+    assert_eq!(writes(&f), 1);
+    let result = undo(
+        &e,
+        1,
+        ChangeOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("Read-back unavailable"))
+    );
+    assert_eq!(writes(&f), 2);
+}
+
+#[tokio::test]
+async fn undo_late_create_warns_without_claiming_readback_missing() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = Some("a".into());
+    c.requested = settings(json!({"vlan":20}));
+    let id = e.store.insert_pending(&c).unwrap();
+    e.settle().await.unwrap();
+    assert!(row(&e).finish.after.is_some());
+    assert_eq!(row(&e).settled_late, Some(true));
+    let r = undo(&e, id, ChangeOptions::default()).await.unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("side effects"))
+    );
+    assert!(
+        !r.warnings
+            .iter()
+            .any(|w| w.contains("Read-back unavailable"))
+    );
+    assert_eq!(writes(&f), 1);
+}
+
+#[tokio::test]
+async fn undo_late_delete_warns_about_unknown_side_effects() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.action = Action::Delete;
+    c.requested = Settings::new();
+    f.delete(&resource()).await.unwrap();
+    let id = e.store.insert_pending(&c).unwrap();
+    e.settle().await.unwrap();
+    assert_eq!(row(&e).settled_late, Some(true));
+    let r = undo(&e, id, ChangeOptions::default()).await.unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("side effects"))
+    );
+    assert!(r.warnings.iter().any(|w| w.contains("references")));
+    assert_eq!(writes(&f), 2);
+}
+
+#[tokio::test]
+async fn undo_originally_forced_change_still_requires_force() {
+    let (e, f, _dir) = setup();
+    f.set_guard(GuardFinding::Risky(vec!["test path".into()]));
+    e.change(
+        intent(json!({"vlan":30})),
+        &ChangeOptions {
+            force: true,
+            ..Default::default()
+        },
+        origin(),
+    )
+    .await
+    .unwrap();
+    assert!(row(&e).new.forced);
+    assert!(matches!(
+        undo(&e, 1, ChangeOptions::default()).await,
+        Err(Error::Refused { .. })
+    ));
+    assert_eq!(writes(&f), 1);
+    undo(
+        &e,
+        1,
+        ChangeOptions {
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(e.store.change(2).unwrap().unwrap().new.forced);
+    assert_eq!(f.last_write_patch(), settings(json!({"vlan":20})));
 }

@@ -134,6 +134,14 @@ impl Store {
             tx.execute_batch(include_str!("store/schema.sql"))
                 .map_err(storage)?;
         }
+        // Install the index on both new databases and existing version-one databases.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS changes_undo_lookup ON changes (
+            controller, outcome, json_extract(record, '$.new.scope.site'),
+            json_extract(record, '$.new.undoes')
+        )",
+        )
+        .map_err(storage)?;
         tx.commit().map_err(storage)?;
         Ok(Self {
             conn: Mutex::new(conn),

@@ -85,13 +85,7 @@ impl Engine {
     }
 
     pub(crate) fn check_undo(&self, c: &Change) -> Result<()> {
-        if c.finish.outcome != Outcome::Succeeded {
-            return Err(Error::Usage(format!(
-                "change {} has outcome {:?}",
-                format_id(c.id),
-                c.finish.outcome
-            )));
-        }
+        Self::check_undo_record(c)?;
         if let Some(id) = self.store.undone_by(&self.scope, c.id)? {
             return Err(Error::Usage(format!(
                 "change {} already undone by {}",
@@ -99,10 +93,23 @@ impl Engine {
                 format_id(id)
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn check_undo_record(c: &Change) -> Result<()> {
+        if c.finish.outcome != Outcome::Succeeded {
+            return Err(Error::Usage(format!(
+                "change {} has outcome {:?}",
+                format_id(c.id),
+                c.finish.outcome
+            )));
+        }
         if !c.state_only && c.new.action != Action::Create && c.new.before.is_none() {
             return Err(Error::Usage("change has no recorded before state".into()));
         }
-        if c.new.action != Action::Delete && c.new.vendor_id.is_none() && c.finish.after.is_none() {
+        if c.new.vendor_id.is_none()
+            && (c.state_only || (c.new.action != Action::Delete && c.finish.after.is_none()))
+        {
             return Err(Error::Usage("change has no recorded resource ID".into()));
         }
         Ok(())
@@ -144,6 +151,9 @@ impl Engine {
         if !patch.contains_key("name") && before.name != redact::REDACTED {
             patch.insert("name".into(), json!(before.name));
         }
+        if c.settled_late != Some(false) {
+            warnings.push("Side effects are unknown".into());
+        }
         warnings.push(
             "Recreated resource may have a new vendor ID; references to the old ID may need repair"
                 .into(),
@@ -164,14 +174,20 @@ impl Engine {
             let expected = after.map_or(&c.new.requested, |r| &r.settings);
             let fields = diff(expected, &live.settings, schema)
                 .into_iter()
-                .filter(|d| after.is_some() || expected.contains_key(&d.path))
+                .filter(|d| {
+                    after.is_some()
+                        || expected.contains_key(&d.path)
+                        || !matches(schema.read_only, &d.path)
+                })
                 .map(|d| d.path)
                 .collect::<Vec<_>>();
             if !fields.is_empty() && !o.overwrite {
                 return Err(Error::Conflict { fields });
             }
-            if after.is_none() || c.settled_late != Some(false) {
+            if after.is_none() {
                 warnings.push("Read-back unavailable; side effects are unknown".into());
+            } else if c.settled_late != Some(false) {
+                warnings.push("Side effects are unknown".into());
             }
             return Ok(Settings::new());
         }
@@ -217,12 +233,12 @@ impl Engine {
             if equal(current, field.before.as_ref()) {
                 continue;
             }
+            if !equal(current, field.after.as_ref()) {
+                conflicts.push(key.clone());
+            }
             if field.before.as_ref().is_some_and(redacted) {
                 warnings.push(format!("Cannot restore field {key}"));
                 continue;
-            }
-            if !equal(current, field.after.as_ref()) {
-                conflicts.push(key.clone());
             }
             if let Some(value) = field
                 .before
@@ -248,7 +264,11 @@ impl Engine {
         origin: Origin,
         warnings: Vec<String>,
     ) -> Result<ChangeResult> {
-        let id = c.new.vendor_id.as_deref().expect("checked resource ID");
+        let id = c
+            .new
+            .vendor_id
+            .as_deref()
+            .ok_or_else(|| Error::Usage("change has no recorded resource ID".into()))?;
         let current = self
             .store
             .expected(&self.scope, c.new.kind, id)?
@@ -266,12 +286,12 @@ impl Engine {
             if equal(live, field.before.as_ref()) {
                 continue;
             }
+            if !equal(live, field.after.as_ref()) {
+                conflicts.push(key.clone());
+            }
             if field.before.as_ref().is_some_and(redacted) {
                 result.warnings.push(format!("Cannot restore field {key}"));
                 continue;
-            }
-            if !equal(live, field.after.as_ref()) {
-                conflicts.push(key.clone());
             }
             match field.before {
                 Some(value) => {

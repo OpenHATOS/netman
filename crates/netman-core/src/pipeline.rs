@@ -308,7 +308,7 @@ impl Engine {
         let lock = tokio::select! {
             biased;
             _ = accepting.wait_for(|value| !*value) => Err(Error::Locked("engine is locking".into())),
-            result = tokio::time::timeout(self.change_wait, self.drain.lock.lock()) => result
+            result = tokio::time::timeout(self.change_wait, self.drain.acquire()) => result
                 .map_err(|_| Error::LockTimeout { controller: self.scope.controller.clone() }),
         }?;
         if !*accepting.borrow() {

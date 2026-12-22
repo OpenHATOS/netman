@@ -31,6 +31,8 @@ pub struct ChangeDrain {
     #[cfg(test)]
     before_send: Mutex<Option<SendPause>>,
     #[cfg(test)]
+    lock_wait: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    #[cfg(test)]
     after_send: Mutex<Option<SendPause>>,
 }
 
@@ -58,6 +60,8 @@ impl ChangeDrain {
             gate: Mutex::new(DrainState::default()),
             #[cfg(test)]
             before_send: Mutex::new(None),
+            #[cfg(test)]
+            lock_wait: Mutex::new(None),
             #[cfg(test)]
             after_send: Mutex::new(None),
         }
@@ -136,6 +140,36 @@ impl ChangeDrain {
         *slot.lock().unwrap() = Some(pair.clone());
         pair
     }
+    #[cfg(test)]
+    pub(crate) fn watch_lock_wait(&self) -> Arc<tokio::sync::Notify> {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        *self.lock_wait.lock().unwrap() = Some(entered.clone());
+        entered
+    }
+
+    pub(crate) async fn acquire(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        #[cfg(not(test))]
+        {
+            self.lock.lock().await
+        }
+        #[cfg(test)]
+        {
+            use std::future::{Future, poll_fn};
+            let lock = self.lock.lock();
+            tokio::pin!(lock);
+            poll_fn(|cx| {
+                let result = lock.as_mut().poll(cx);
+                if result.is_pending()
+                    && let Some(entered) = self.lock_wait.lock().unwrap().take()
+                {
+                    entered.notify_one();
+                }
+                result
+            })
+            .await
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pause_before_send(&self) -> SendPause {
         Self::pause(&self.before_send)
@@ -281,9 +315,17 @@ impl Engine {
                     kind: None,
                     outcome: None,
                 })?;
-                Ok(
-                    json!({"items": changes.into_iter().map(|c| self.change_output(c)).collect::<Vec<_>>() }),
-                )
+                let ids = changes.iter().map(|c| c.id).collect::<Vec<_>>();
+                let undone = self.store.undone_ids(&self.scope, &ids)?;
+                let items = changes
+                    .into_iter()
+                    .map(|c| {
+                        let undoable =
+                            Self::check_undo_record(&c).is_ok() && !undone.contains(&c.id);
+                        self.change_output(c, undoable)
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"items": items}))
             }
             Verb::Undo => {
                 let id = parse_id(target(&req.inputs)?)?;
@@ -297,7 +339,8 @@ impl Engine {
                     .change(id)?
                     .filter(|c| c.new.scope == self.scope)
                     .ok_or_else(|| Error::NotFound(format!("change {id} not found")))?;
-                Ok(self.change_output(change))
+                let undoable = self.check_undo(&change).is_ok();
+                Ok(self.change_output(change, undoable))
             }
             _ => Err(self.unsupported(op)),
         }
@@ -312,8 +355,7 @@ impl Engine {
         result
     }
 
-    fn change_output(&self, mut change: Change) -> Value {
-        let undoable = self.check_undo(&change).is_ok();
+    fn change_output(&self, mut change: Change, undoable: bool) -> Value {
         let schema = self.schema(change.new.kind);
         if let Value::Object(inputs) = &change.new.inputs {
             change.new.inputs = json!(visible(inputs, schema));
@@ -623,7 +665,7 @@ mod tests {
             expected_before: Some(settings.clone()),
             expected_after: Some(settings),
         };
-        let output = engine.change_output(change);
+        let output = engine.change_output(change, true);
         for pointer in [
             "/new/inputs",
             "/new/requested",
