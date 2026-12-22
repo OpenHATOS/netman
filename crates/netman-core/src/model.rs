@@ -84,10 +84,23 @@ pub struct KindSchema {
 }
 #[must_use]
 pub fn matches(patterns: &[&str], key: &str) -> bool {
+    // An exact exclusion takes precedence over a broader wildcard.
+    if patterns
+        .iter()
+        .any(|pattern| pattern.strip_prefix('!') == Some(key))
+    {
+        return false;
+    }
     patterns.iter().any(|pattern| {
-        pattern
-            .strip_suffix('*')
-            .map_or(*pattern == key, |prefix| key.starts_with(prefix))
+        if pattern.starts_with('!') {
+            false
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            key.starts_with(prefix)
+        } else if let Some(suffix) = pattern.strip_prefix('*') {
+            key.ends_with(suffix)
+        } else {
+            *pattern == key
+        }
     })
 }
 
@@ -105,6 +118,13 @@ mod tests {
         assert!(matches(&["*"], "anything"));
         assert!(matches(&["*"], ""));
         assert!(!matches(&[], "name"));
+        assert!(matches(&["*_key"], "private_key"));
+        assert!(matches(&["*_key"], "_key"));
+        assert!(!matches(&["*_key"], "private_key_count"));
+        assert!(!matches(&["*_key"], "key"));
+        assert!(!matches(&["*_key", "!public_key"], "public_key"));
+        assert!(matches(&["!public_key", "*_key"], "private_key"));
+        assert!(!matches(&["!public_key"], "private_key"));
     }
 
     #[test]

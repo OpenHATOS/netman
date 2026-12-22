@@ -33,37 +33,100 @@ const BASE: KindSchema = KindSchema {
         "certificate",
         "csrf_token",
         "ubic_2fa_token",
+        "syslog_key",
+        "guest_token",
+        "*_key",
+        "*_token",
+        "*_secret",
+        "*_password",
+        "*_passphrase",
+        "*_psk",
+        "!api_key_secret",
+        "!auth_header_secret",
+        "!public_key",
+        "!has_psk",
+        "!has_private_key",
+        "!has_preshared_key",
     ],
     volatile: &[],
     harmless: &[],
 };
-const LIVE: KindSchema = KindSchema {
-    volatile: &[
-        "rx_bytes",
-        "tx_bytes",
-        "rx_packets",
-        "tx_packets",
-        "rx_errors",
-        "tx_errors",
-        "rx_dropped",
-        "tx_dropped",
-        "rx_rate",
-        "tx_rate",
-        "rx_bytes-r",
-        "tx_bytes-r",
-        "uptime",
-        "signal",
-        "rssi",
-        "last_seen",
-        "last_seen_at",
-        "bytes-r",
-    ],
-    ..BASE
-};
+macro_rules! live_schema {
+    ($($extra:literal),* $(,)?) => {
+        KindSchema {
+            volatile: &[
+                "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
+                "rx_errors", "tx_errors", "rx_dropped", "tx_dropped",
+                "rx_rate", "tx_rate", "rx_bytes-r", "tx_bytes-r",
+                "uptime", "signal", "rssi", "last_seen", "last_seen_at", "bytes-r",
+                $($extra),*
+            ],
+            ..BASE
+        }
+    };
+}
+
+// A device's port_table contains the same status fields as a standalone port.
+macro_rules! port_schema {
+    ($($extra:literal),* $(,)?) => {
+        live_schema!(
+            "mac_table_count", "poe_class", "poe_current", "poe_power", "poe_voltage",
+            "port_delta", "rx_broadcast", "rx_multicast", "tx_broadcast", "tx_multicast",
+            "rx_rate-max", "tx_rate-max", "sfp_rxpower", "sfp_txpower",
+            "sfp_temperature", "sfp_voltage", "sfp_current", "satisfaction",
+            $($extra),*
+        )
+    };
+}
+const PORTS: KindSchema = port_schema!();
+const DEVICES: KindSchema = port_schema!(
+    "_uptime",
+    "bytes",
+    "bytes-d",
+    "rx_bytes-d",
+    "tx_bytes-d",
+    "last_downtime_stats",
+    "last_successful_config_application_time",
+    "min_inform_interval_seconds",
+    "next_interval",
+    "num_sta",
+    "pathmon",
+    "radio_table_stats",
+    "speedtest-status",
+    "stat",
+    "sys_stats",
+    "system-stats",
+    "temperatures",
+    "total_used_power",
+    "uptime_stats",
+    "mac_table",
+    "mac_table_ipv6",
+    "latency",
+    "vap_table",
+);
+const CLIENTS: KindSchema = live_schema!(
+    "_ipv6_addresses_reported_at_by_*",
+    "_last_reachable_by_*",
+    "_last_seen_by_*",
+    "_uptime_by_*",
+    "anomalies",
+    "ccq",
+    "idletime",
+    "powersave_enabled",
+    "satisfaction*",
+    "tx_retries",
+    "wifi_tx_attempts",
+    "wifi_tx_retries_percentage",
+    "wired-rx_*",
+    "wired-tx_*",
+    "signal_dbm",
+);
 
 pub fn schema(kind: Kind) -> &'static KindSchema {
     match kind {
-        Kind::Devices | Kind::Ports | Kind::Clients => &LIVE,
+        Kind::Devices => &DEVICES,
+        Kind::Ports => &PORTS,
+        Kind::Clients => &CLIENTS,
         _ => &BASE,
     }
 }

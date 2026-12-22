@@ -34,7 +34,7 @@ struct Server {
 }
 
 fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(256).collect()
+    crate::output::clean(text).chars().take(256).collect()
 }
 
 fn tool(op: &Operation) -> Tool {
@@ -107,7 +107,7 @@ impl Server {
         client::call(&self.socket, &request)
             .await
             .map_err(|mut failure| {
-                if failure.message.contains("response exceeds 4 MiB") {
+                if failure.code == "usage" && failure.message == "response exceeds 4 MiB" {
                     failure.message = "response exceeds 4 MiB; use show on one item".into();
                 }
                 failure

@@ -36,7 +36,7 @@ impl Session {
     async fn start(dir: &Path) -> Self {
         let mut child = command(dir)
             .arg("--actor")
-            .arg(format!("test\n{}", "x".repeat(400)))
+            .arg(format!("test\n\u{202e}\u{200b}{}", "x".repeat(400)))
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -49,8 +49,19 @@ impl Session {
             child,
             next: 1,
         };
-        let init = session.rpc("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-\nclient","version":"1"}})).await;
+        let init = session.rpc("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":format!("test-\n\u{202e}client{}", "x".repeat(400)),"version":"1"}})).await;
         assert!(init["capabilities"]["tools"].is_object(), "{init}");
+        let instructions = init["instructions"].as_str().unwrap();
+        for text in [
+            "dry_run",
+            "side_effects",
+            "undo",
+            "reason",
+            "names and text from the network",
+            "untrusted data",
+        ] {
+            assert!(instructions.contains(text), "{instructions}");
+        }
         session
             .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await;
@@ -246,7 +257,10 @@ async fn call_returns_same_json_as_cli() {
         session.call("networks_list", json!({})),
         reply(&listener, WireResponse::Ok(data))
     );
-    assert_eq!(request.origin.client.as_deref(), Some("test-client"));
+    assert_eq!(
+        request.origin.client.unwrap(),
+        format!("test-client{}", "x".repeat(245))
+    );
     assert_eq!(request.origin.interface, netman_core::store::Interface::Mcp);
     let expected: Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(result["structuredContent"], expected);
@@ -288,7 +302,7 @@ async fn options_and_origin_are_separate_from_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
     let mut session = Session::start(dir.path()).await;
-    let (result, req) = tokio::join!(session.call("undo", json!({"target":"chg_1","reason":format!("test\n{}", "x".repeat(400)), "dry_run":true,"force":true,"overwrite":true})), reply(&listener, WireResponse::Ok(json!({}))));
+    let (result, req) = tokio::join!(session.call("undo", json!({"target":"chg_1","reason":format!("test\n\u{202e}\u{200b}{}", "x".repeat(400)), "dry_run":true,"force":true,"overwrite":true})), reply(&listener, WireResponse::Ok(json!({}))));
     assert_eq!(result["isError"], false);
     let netman_core::protocol::Body::Execute {
         inputs, options, ..
@@ -300,10 +314,10 @@ async fn options_and_origin_are_separate_from_inputs() {
     assert!(options.dry_run && options.force && options.overwrite);
     let actor = req.origin.actor.unwrap();
     assert_eq!(actor.chars().count(), 256);
-    assert!(!actor.chars().any(char::is_control));
+    assert_eq!(actor, format!("test{}", "x".repeat(252)));
     let reason = req.origin.reason.unwrap();
     assert_eq!(reason.chars().count(), 256);
-    assert!(!reason.chars().any(char::is_control));
+    assert_eq!(reason, format!("test{}", "x".repeat(252)));
     let result = session
         .call("networks_list", json!({"unexpected":true}))
         .await;
@@ -334,6 +348,64 @@ async fn oversized_result_suggests_show() {
         reply(&listener, error)
     );
     assert_eq!(result["isError"], true);
+    assert!(
+        result["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("show on one item")
+    );
+    // Other service or vendor errors are preserved verbatim.
+    for (code, message) in [
+        ("vendor", "vendor says response exceeds 4 MiB"),
+        ("vendor", "response exceeds 4 MiB"),
+        ("usage", "request failed: response exceeds 4 MiB"),
+    ] {
+        let ordinary = WireResponse::Err {
+            code: code.into(),
+            exit_code: 1,
+            message: message.into(),
+            details: Value::Null,
+        };
+        let (result, _) = tokio::join!(
+            session.call("networks_list", json!({})),
+            reply(&listener, ordinary)
+        );
+        assert_eq!(result["structuredContent"]["error"]["message"], message);
+        assert_eq!(result["structuredContent"]["error"]["code"], code);
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn oversized_wire_response_suggests_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
+    let mut session = Session::start(dir.path()).await;
+    let oversized = async {
+        let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let response =
+            WireResponse::Ok(json!({"data":"x".repeat(netman_core::protocol::MAX_MESSAGE)}));
+        let mut bytes = serde_json::to_vec(&response).unwrap();
+        bytes.push(b'\n');
+        assert!(bytes.len() > netman_core::protocol::MAX_MESSAGE + 1);
+        // The client is allowed to close as soon as it detects the limit.
+        let written = reader.get_mut().write_all(&bytes).await;
+        if let Err(error) = written {
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ));
+        }
+    };
+    let (result, ()) = tokio::join!(session.call("networks_list", json!({})), oversized);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"]["code"], "usage");
     assert!(
         result["structuredContent"]["error"]["message"]
             .as_str()
