@@ -56,7 +56,7 @@ impl FromStr for Kind {
             .iter()
             .copied()
             .find(|kind| kind.as_str() == s)
-            .ok_or_else(|| "unknown resource kind".to_owned())
+            .ok_or_else(|| format!("unknown resource kind: {s}"))
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,4 +80,42 @@ pub fn matches(patterns: &[&str], key: &str) -> bool {
             .strip_suffix('*')
             .map_or(*pattern == key, |prefix| key.starts_with(prefix))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_exact_prefix_and_wildcard() {
+        assert!(matches(&["name"], "name"));
+        assert!(!matches(&["name"], "names"));
+        assert!(matches(&["stat_*"], "stat_rx"));
+        assert!(matches(&["stat_*"], "stat_"));
+        assert!(!matches(&["stat_*"], "x_stat_rx"));
+        assert!(matches(&["*"], "anything"));
+        assert!(matches(&["*"], ""));
+        assert!(!matches(&[], "name"));
+    }
+
+    #[test]
+    fn kinds_round_trip() {
+        for &kind in Kind::ALL {
+            let name = kind.as_str();
+            assert_eq!(name.parse::<Kind>().unwrap(), kind);
+            let serialized = serde_json::to_value(kind).unwrap();
+            assert_eq!(serialized, name);
+            assert_eq!(serde_json::from_value::<Kind>(serialized).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn kind_error_names_rejected_value() {
+        assert!(
+            "unknown-kind"
+                .parse::<Kind>()
+                .unwrap_err()
+                .contains("unknown-kind")
+        );
+    }
 }

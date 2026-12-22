@@ -6,3 +6,9 @@ pub mod diff;
 pub mod model;
 pub mod redact;
 pub mod store;
+
+pub mod adapter;
+pub mod catalog;
+pub mod engine;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;

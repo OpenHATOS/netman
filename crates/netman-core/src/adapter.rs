@@ -1,0 +1,51 @@
+use crate::{
+    catalog::{Operation, Verb},
+    error::{self, VendorError},
+    model::{Kind, KindSchema, Resource, Settings},
+    store::Action,
+};
+use async_trait::async_trait;
+use serde::Serialize;
+
+#[async_trait]
+pub trait Adapter: Send + Sync {
+    fn vendor(&self) -> &'static str;
+    fn supports(&self, op: &Operation) -> bool;
+    fn schema(&self, kind: Kind) -> &'static KindSchema;
+    /// Translate operation inputs into vendor settings.
+    /// # Errors
+    /// Returns an error for invalid inputs.
+    fn settings_from_inputs(
+        &self,
+        kind: Kind,
+        verb: Verb,
+        inputs: &Settings,
+    ) -> error::Result<Settings>;
+    async fn info(&self) -> Result<ControllerInfo, VendorError>;
+    async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError>;
+    async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError>;
+    async fn create(&self, kind: Kind, settings: &Settings) -> Result<String, VendorError>;
+    async fn update(&self, current: &Resource, patch: &Settings) -> Result<(), VendorError>;
+    async fn delete(&self, current: &Resource) -> Result<(), VendorError>;
+    async fn guard(&self, planned: &Planned<'_>) -> Result<GuardFinding, VendorError>;
+}
+
+#[derive(Debug, Serialize)]
+pub struct ControllerInfo {
+    pub version: String,
+    pub site_id: String,
+}
+
+pub struct Planned<'a> {
+    pub action: Action,
+    pub kind: Kind,
+    pub current: Option<&'a Resource>,
+    pub patch: &'a Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardFinding {
+    Safe,
+    Risky(Vec<String>),
+    PathUnknown(String),
+}
