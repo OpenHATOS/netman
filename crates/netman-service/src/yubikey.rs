@@ -11,7 +11,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -252,7 +252,7 @@ impl KeySource for YubiKeySource {
     ) -> Result<(Zeroizing<Vec<u8>>, EnrolledKey, Box<dyn Presence>)> {
         let mut missing_plugin = false;
         for key in &keys.keys {
-            let Ok(mut guard) = KeyGuard::start(key.serial) else {
+            let Ok(guard) = KeyGuard::start(key.serial) else {
                 continue;
             };
             // Recheck the policies and enrollment before invoking the decryption plugin.
@@ -291,23 +291,56 @@ impl KeySource for YubiKeySource {
     }
 }
 
-struct KeyPresence(Option<pcsc::Card>);
+struct KeyPresence {
+    card: Option<pcsc::Card>,
+    context: pcsc::Context,
+    reader: Mutex<pcsc::ReaderState>,
+    event_count: u32,
+}
+
+fn card_present(
+    handle: std::result::Result<pcsc::Status, pcsc::Error>,
+    reader: std::result::Result<(pcsc::State, u32), pcsc::Error>,
+    event_count: u32,
+) -> bool {
+    let handle_present = match handle {
+        Ok(status) => status
+            .intersects(pcsc::Status::PRESENT | pcsc::Status::POWERED | pcsc::Status::SPECIFIC),
+        Err(pcsc::Error::ResetCard | pcsc::Error::UnpoweredCard) => true,
+        Err(_) => false,
+    };
+    let reader_present = match reader {
+        Ok((state, count)) => state.contains(pcsc::State::PRESENT) && count == event_count,
+        Err(pcsc::Error::Timeout) => true,
+        Err(_) => false,
+    };
+    handle_present && reader_present
+}
 
 impl Presence for KeyPresence {
     fn is_present(&self) -> bool {
-        self.0.as_ref().is_some_and(|card| {
-            card.status2_owned().is_ok_and(|status| {
-                status.status().intersects(
-                    pcsc::Status::PRESENT | pcsc::Status::POWERED | pcsc::Status::SPECIFIC,
-                )
-            })
-        })
+        let Some(card) = &self.card else {
+            return false;
+        };
+        let Ok(mut reader) = self.reader.lock() else {
+            return false;
+        };
+        let handle = card.status2_owned().map(|status| status.status());
+        let state = self
+            .context
+            .get_status_change(Duration::ZERO, std::slice::from_mut(&mut *reader))
+            .map(|()| (reader.event_state(), reader.event_count()));
+        let present = card_present(handle, state, self.event_count);
+        if present && state.is_ok() {
+            reader.sync_current_state();
+        }
+        present
     }
 }
 
 impl Drop for KeyPresence {
     fn drop(&mut self) {
-        if let Some(card) = self.0.take()
+        if let Some(card) = self.card.take()
             && let Err((card, _)) = card.disconnect(pcsc::Disposition::LeaveCard)
         {
             // Dropping the returned handle would reset the card.
@@ -377,7 +410,7 @@ impl KeyGuard {
         Ok(Self { context, reader })
     }
 
-    fn connect(&mut self, serial: u32) -> Result<KeyPresence> {
+    fn connect(self, serial: u32) -> Result<KeyPresence> {
         let mut key = LeaveCard::open(serial)?;
         if key.name().as_bytes() != self.reader.name().to_bytes() {
             return Err(locked());
@@ -390,18 +423,13 @@ impl KeyGuard {
                 pcsc::Protocols::ANY,
             )
             .map_err(|_| locked())?;
-        let presence = KeyPresence(Some(card));
-        let previous = self.reader.event_count();
-        match self
-            .context
-            .get_status_change(Duration::ZERO, std::slice::from_mut(&mut self.reader))
-        {
-            Err(pcsc::Error::Timeout) => {}
-            Ok(())
-                if self.reader.event_count() == previous
-                    && self.reader.event_state().contains(pcsc::State::PRESENT) => {}
-            _ => return Err(locked()),
-        }
+        let event_count = self.reader.event_count();
+        let presence = KeyPresence {
+            card: Some(card),
+            context: self.context,
+            reader: Mutex::new(self.reader),
+            event_count,
+        };
         key.disconnect()?;
         if !presence.is_present() {
             return Err(locked());
@@ -420,6 +448,39 @@ mod tests {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[test]
+    fn presence_requires_handle_and_unchanged_reader() {
+        use pcsc::{Error as PcscError, State, Status};
+        for (handle, valid) in [
+            (Ok(Status::PRESENT), true),
+            (Ok(Status::POWERED), true),
+            (Ok(Status::SPECIFIC), true),
+            (Ok(Status::ABSENT), false),
+            (Err(PcscError::ResetCard), true),
+            (Err(PcscError::UnpoweredCard), true),
+            (Err(PcscError::RemovedCard), false),
+            (Err(PcscError::ReaderUnavailable), false),
+            (Err(PcscError::NoService), false),
+            (Err(PcscError::InvalidHandle), false),
+        ] {
+            for (reader, unchanged) in [
+                (Ok((State::PRESENT, 7)), true),
+                (Ok((State::PRESENT, 8)), false),
+                (Ok((State::EMPTY, 7)), false),
+                (Ok((State::EMPTY, 8)), false),
+                (Err(PcscError::Timeout), true),
+                (Err(PcscError::ReaderUnavailable), false),
+                (Err(PcscError::NoService), false),
+            ] {
+                assert_eq!(
+                    card_present(handle, reader, 7),
+                    valid && unchanged,
+                    "handle={handle:?}, reader={reader:?}"
+                );
+            }
+        }
     }
 
     #[test]
