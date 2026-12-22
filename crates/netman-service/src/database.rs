@@ -11,7 +11,7 @@ use std::path::Path;
 pub fn open(vault: &mut Vault, path: &Path) -> Result<Store> {
     match Store::open(path, &DbKey::from_bytes(*vault.db_key())) {
         Ok(store) => {
-            finish(vault, &store)?;
+            finish_pending(vault, &store)?;
             Ok(store)
         }
         Err(error) => {
@@ -20,13 +20,16 @@ pub fn open(vault: &mut Vault, path: &Path) -> Result<Store> {
             };
             let store = Store::open(path, &DbKey::from_bytes(*next))?;
             vault.finish_db_key_change()?;
-            finish(vault, &store)?;
+            finish_pending(vault, &store)?;
             Ok(store)
         }
     }
 }
 
-fn finish(vault: &mut Vault, store: &Store) -> Result<()> {
+/// Complete pending database key changes after a vault save.
+/// # Errors
+/// Returns an error if the database rekey or vault save fails; retry to finish.
+pub fn finish_pending(vault: &mut Vault, store: &Store) -> Result<()> {
     while let Some(next) = vault.next_db_key() {
         store.change_key(&DbKey::from_bytes(*next))?;
         vault.finish_db_key_change()?;
@@ -38,7 +41,7 @@ fn finish(vault: &mut Vault, store: &Store) -> Result<()> {
 /// # Errors
 /// Returns an error if removal, rekeying or saving the vault fails.
 pub fn remove_key(vault: &mut Vault, store: &Store, serial: u32) -> Result<()> {
-    finish(vault, store)?;
+    finish_pending(vault, store)?;
     vault.remove_key(serial)?;
-    finish(vault, store)
+    finish_pending(vault, store)
 }

@@ -1067,6 +1067,53 @@ mod tests {
     }
 
     #[test]
+    fn finish_pending_after_save_and_retry() {
+        use netman_core::store::{DbKey, Store};
+        for failure in 0..=2 {
+            let (dir, paths, source, first) = setup();
+            let (_, second) = key(2);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            vault.add_key(second).unwrap();
+            let old = DbKey::from_bytes(*vault.db_key());
+            let path = dir.path().join("db");
+            let store = crate::database::open(&mut vault, &path).unwrap();
+            let id = record(&store);
+            KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+            vault.set_secret("lab-key", SECRET.into()).unwrap();
+            assert!(vault.next_db_key().is_some());
+            if failure == 1 {
+                let blocker = Store::open(&path, &old).unwrap();
+                assert!(crate::database::finish_pending(&mut vault, &store).is_err());
+                assert!(vault.next_db_key().is_some());
+                drop(blocker);
+            } else if failure == 2 {
+                // Rekey succeeds but refresh_keys cannot load enrollment.
+                let saved_keys = fs::read(&paths.keys).unwrap();
+                fs::remove_file(&paths.keys).unwrap();
+                assert!(crate::database::finish_pending(&mut vault, &store).is_err());
+                assert!(vault.next_db_key().is_some());
+                assert!(store.change(id).unwrap().is_some());
+                fs::write(&paths.keys, saved_keys).unwrap();
+            }
+            crate::database::finish_pending(&mut vault, &store).unwrap();
+            assert!(vault.next_db_key().is_none());
+            assert!(store.change(id).unwrap().is_some());
+            crate::database::finish_pending(&mut vault, &store).unwrap();
+            drop(store);
+            assert!(Store::open(&path, &old).is_err());
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            assert!(vault.next_db_key().is_none());
+            assert!(
+                crate::database::open(&mut vault, &path)
+                    .unwrap()
+                    .change(id)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn second_removal_finishes_the_first() {
         let (dir, paths, source, first) = setup();
         let (second_source, second) = key(2);
