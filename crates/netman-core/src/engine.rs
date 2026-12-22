@@ -1,10 +1,11 @@
 use crate::{
     adapter::Adapter,
-    catalog::{OpClass, Operation, Verb},
+    catalog::{Operation, Verb},
     error::{Error, Result},
     model::{Kind, KindSchema, Resource, Settings},
+    pipeline::Intent,
     redact,
-    store::{Change, ChangeFilter, Origin, Scope, Store, parse_id},
+    store::{Action, Change, ChangeFilter, Origin, Scope, Store, parse_id},
 };
 use serde_json::{Value, json};
 use std::{
@@ -285,9 +286,7 @@ impl Engine {
     /// Returns an error if inputs are invalid, the operation is unsupported, or the read fails.
     pub async fn execute(&self, op: &Operation, req: Request) -> Result<Value> {
         validate(op, &req.inputs)?;
-        if (op.class == OpClass::Config && op.verb != Verb::Undo)
-            || (op.kind.is_some() && !self.adapter.supports(op))
-        {
+        if op.kind.is_some() && !self.adapter.supports(op) {
             return Err(self.unsupported(op));
         }
         match op.verb {
@@ -302,6 +301,41 @@ impl Engine {
                 let kind = op.kind.ok_or_else(|| self.unsupported(op))?;
                 let resource = self.resolve(kind, target(&req.inputs)?).await?;
                 Ok(self.resource_output(&resource, true))
+            }
+            Verb::Create | Verb::Update | Verb::Delete => {
+                let kind = op.kind.ok_or_else(|| self.unsupported(op))?;
+                let action = match op.verb {
+                    Verb::Create => Action::Create,
+                    Verb::Update => Action::Update,
+                    _ => Action::Delete,
+                };
+                let patch = if action == Action::Delete {
+                    Settings::new()
+                } else {
+                    self.adapter
+                        .settings_from_inputs(kind, op.verb, &req.inputs)?
+                };
+                let target = if action == Action::Create {
+                    None
+                } else {
+                    Some(self.resolve(kind, target(&req.inputs)?).await?)
+                };
+                Ok(json!(
+                    self.change(
+                        Intent {
+                            operation: op.tool_name(),
+                            action,
+                            kind,
+                            target,
+                            patch,
+                            inputs: json!(req.inputs),
+                            undoes: None
+                        },
+                        &req.options,
+                        req.origin
+                    )
+                    .await?
+                ))
             }
             Verb::ConfigCheck => {
                 let info = self.adapter.info().await.map_err(Error::Vendor)?;
@@ -342,7 +376,6 @@ impl Engine {
                 let undoable = self.check_undo(&change).is_ok();
                 Ok(self.change_output(change, undoable))
             }
-            _ => Err(self.unsupported(op)),
         }
     }
 
@@ -549,7 +582,10 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_operation_names_the_vendor() {
-        let (engine, _dir) = engine(vec![]);
+        let (mut engine, _dir) = engine(vec![]);
+        let fake = Arc::new(FakeAdapter::new(vec![]));
+        fake.reject_operations();
+        engine.adapter = fake;
         let error = engine
             .execute(
                 find("networks_create").unwrap(),

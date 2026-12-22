@@ -1,5 +1,6 @@
 mod client;
 mod kinds;
+mod networks;
 
 use async_trait::async_trait;
 use client::{Client, failure, unsupported};
@@ -9,6 +10,7 @@ use netman_core::{
     config::ControllerConfig,
     error::{Delivery, Error, Result, VendorError},
     model::{Kind, KindSchema, Resource, Settings},
+    store::Action,
 };
 use reqwest::Method;
 use secrecy::SecretString;
@@ -36,17 +38,18 @@ impl Adapter for UnifiAdapter {
     }
     fn supports(&self, op: &Operation) -> bool {
         matches!(op.verb, Verb::List | Verb::Show)
+            || (op.kind == Some(Kind::Networks)
+                && matches!(op.verb, Verb::Create | Verb::Update | Verb::Delete))
     }
     fn schema(&self, kind: Kind) -> &'static KindSchema {
         kinds::schema(kind)
     }
-    fn settings_from_inputs(
-        &self,
-        _kind: Kind,
-        _verb: Verb,
-        _inputs: &Settings,
-    ) -> Result<Settings> {
-        Err(Error::Vendor(unsupported()))
+    fn settings_from_inputs(&self, kind: Kind, verb: Verb, inputs: &Settings) -> Result<Settings> {
+        if kind == Kind::Networks {
+            networks::settings_from_inputs(verb, inputs)
+        } else {
+            Err(Error::Vendor(unsupported()))
+        }
     }
     async fn info(&self) -> std::result::Result<ControllerInfo, VendorError> {
         let info = self.client.info().await?;
@@ -89,25 +92,42 @@ impl Adapter for UnifiAdapter {
     }
     async fn create(
         &self,
-        _kind: Kind,
-        _settings: &Settings,
+        kind: Kind,
+        settings: &Settings,
     ) -> std::result::Result<String, VendorError> {
-        Err(unsupported())
+        if kind == Kind::Networks {
+            networks::create(&self.client, settings).await
+        } else {
+            Err(unsupported())
+        }
     }
     async fn update(
         &self,
-        _current: &Resource,
-        _patch: &Settings,
+        current: &Resource,
+        patch: &Settings,
     ) -> std::result::Result<(), VendorError> {
-        Err(unsupported())
+        if current.kind == Kind::Networks {
+            networks::update(&self.client, current, patch).await
+        } else {
+            Err(unsupported())
+        }
     }
-    async fn delete(&self, _current: &Resource) -> std::result::Result<(), VendorError> {
-        Err(unsupported())
+    async fn delete(&self, current: &Resource) -> std::result::Result<(), VendorError> {
+        if current.kind == Kind::Networks {
+            networks::delete(&self.client, current).await
+        } else {
+            Err(unsupported())
+        }
     }
-    async fn guard(
-        &self,
-        _planned: &Planned<'_>,
-    ) -> std::result::Result<GuardFinding, VendorError> {
-        Ok(GuardFinding::PathUnknown("not supported yet".into()))
+    async fn guard(&self, planned: &Planned<'_>) -> std::result::Result<GuardFinding, VendorError> {
+        if planned.kind != Kind::Networks {
+            return Ok(GuardFinding::PathUnknown("not supported yet".into()));
+        }
+        if planned.action == Action::Create {
+            return Ok(GuardFinding::Safe);
+        }
+        Ok(GuardFinding::Risky(vec![
+            "connection check is not available yet".into(),
+        ]))
     }
 }

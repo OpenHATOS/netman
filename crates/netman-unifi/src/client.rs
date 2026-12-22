@@ -107,7 +107,6 @@ fn map_error(error: &unifly_api::Error) -> VendorError {
         ApiError::Integration { status, .. } => status_error(*status),
         ApiError::SessionApi { message } => message
             .strip_prefix("HTTP ")
-            .or_else(|| message.strip_prefix("UniFi OS error "))
             .and_then(|s| s.get(..3))
             .and_then(|s| s.parse().ok())
             .map_or_else(
@@ -150,7 +149,8 @@ impl Client {
             .timeout(config.timeout)
             .user_agent("unifly/0.1.0")
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
         match config.tls {
             TlsMode::System => {}
             TlsMode::DangerAcceptInvalid => builder = builder.danger_accept_invalid_certs(true),
@@ -221,23 +221,81 @@ impl Client {
         };
         result.map_err(|error| {
             let mut mapped = map_error(&error);
-            if let unifly_api::Error::SessionApi { message } = &error
-                && let Some((_, raw)) = message
+            self.append_reason(&error, &mut mapped, body, official);
+            mapped
+        })
+    }
+
+    fn append_reason(
+        &self,
+        error: &unifly_api::Error,
+        mapped: &mut VendorError,
+        body: Option<&Value>,
+        official: bool,
+    ) {
+        let mut details = Vec::new();
+        match error {
+            unifly_api::Error::SessionApi { message } => {
+                if let Some((_, raw)) = message
                     .strip_prefix("HTTP ")
                     .and_then(|s| s.split_once(": "))
-                && let Ok(value) = serde_json::from_str::<Value>(raw)
-                && let Some(message) = if official {
-                    value["message"].as_str()
-                } else {
-                    value["meta"]["msg"].as_str()
+                {
+                    let parsed = serde_json::from_str::<Value>(raw);
+                    let cut_short = raw.len() >= 200 && parsed.is_err();
+                    let os_error = parsed.as_ref().is_ok_and(|v| v.get("error").is_some());
+                    let fields: &[&str] = if official || os_error {
+                        &["message", "code"]
+                    } else {
+                        &["msg"]
+                    };
+                    for field in fields {
+                        let value = parsed
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| {
+                                if official || os_error {
+                                    v.get(*field).or_else(|| v.get("error")?.get(*field))
+                                } else {
+                                    v.get("meta")?.get(*field)
+                                }
+                            })
+                            .cloned()
+                            .or_else(|| cut_short.then(|| preview_field(raw, field)).flatten());
+                        if let Some(value) = value
+                            && let Some(text) = value
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| value.is_number().then(|| value.to_string()))
+                        {
+                            details.push(text);
+                        }
+                    }
+                    if cut_short {
+                        mapped
+                            .message
+                            .push_str(" (controller message was cut short)");
+                    }
+                } else if let Some((code, reason)) = message
+                    .strip_prefix("UniFi OS error ")
+                    .and_then(|s| s.split_once(": "))
+                {
+                    details.push(code.to_owned());
+                    details.push(reason.to_owned());
                 }
-                && let Some(message) = self.safe_message(message, body)
-            {
+            }
+            unifly_api::Error::Authentication { message } => {
+                if let Some(reason) = message.strip_prefix("API key rejected: ") {
+                    details.push(reason.to_owned());
+                }
+            }
+            _ => {}
+        }
+        for detail in details {
+            if let Some(message) = self.safe_message(&detail, body) {
                 mapped.message.push_str(": ");
                 mapped.message.push_str(&message);
             }
-            mapped
-        })
+        }
     }
 
     pub async fn legacy(
@@ -367,6 +425,17 @@ impl Client {
             }
         }
     }
+}
+
+// A preview may end partway through a JSON object. Only recover complete
+// scalar values, never include raw response text in an error.
+fn preview_field(raw: &str, field: &str) -> Option<Value> {
+    let (_, tail) = raw.split_once(&format!("\"{field}\""))?;
+    let tail = tail.trim_start().strip_prefix(':')?.trim_start();
+    serde_json::Deserializer::from_str(tail)
+        .into_iter::<Value>()
+        .next()?
+        .ok()
 }
 
 fn contains_body_value(message: &str, body: &Value) -> bool {
