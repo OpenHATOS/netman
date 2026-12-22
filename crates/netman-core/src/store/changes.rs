@@ -1,0 +1,295 @@
+use super::{Store, decode, encode, expected, storage};
+use crate::{
+    diff::FieldChange,
+    error::{Error, Result},
+    model::{Kind, Resource, Settings},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub controller: String,
+    pub site: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Create,
+    Update,
+    Delete,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pending,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interface {
+    Cli,
+    Mcp,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub interface: Interface,
+    pub os_user: String,
+    pub client: Option<String>,
+    pub actor: Option<String>,
+    pub reason: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewChange {
+    pub scope: Scope,
+    pub operation: String,
+    pub action: Action,
+    pub kind: Kind,
+    pub vendor_id: Option<String>,
+    pub name: String,
+    pub inputs: Value,
+    pub requested: Settings,
+    pub before: Option<Resource>,
+    pub existing_ids: Vec<String>,
+    pub origin: Origin,
+    pub forced: bool,
+    pub undoes: Option<i64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finish {
+    pub outcome: Outcome,
+    pub after: Option<Resource>,
+    #[serde(with = "stored_field_changes")]
+    pub side_effects: Vec<FieldChange>,
+    pub error: Option<String>,
+}
+// Wrap present values in a one-element array so JSON null remains distinct
+// from a field that was absent.
+mod stored_field_changes {
+    use super::FieldChange;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredFieldChange {
+        path: String,
+        before: Option<[Value; 1]>,
+        after: Option<[Value; 1]>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        changes: &[FieldChange],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        changes
+            .iter()
+            .map(|change| StoredFieldChange {
+                path: change.path.clone(),
+                before: change.before.clone().map(|value| [value]),
+                after: change.after.clone().map(|value| [value]),
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<FieldChange>, D::Error> {
+        Ok(Vec::<StoredFieldChange>::deserialize(deserializer)?
+            .into_iter()
+            .map(|change| FieldChange {
+                path: change.path,
+                before: change.before.map(|[value]| value),
+                after: change.after.map(|[value]| value),
+            })
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub id: i64,
+    pub created_at: String,
+    pub trace_id: String,
+    pub new: NewChange,
+    pub finish: Finish,
+    pub state_only: bool,
+    pub expected_before: Option<Settings>,
+    pub expected_after: Option<Settings>,
+}
+#[derive(Debug, Clone)]
+pub struct ChangeFilter {
+    pub limit: u32,
+    pub kind: Option<Kind>,
+    pub outcome: Option<Outcome>,
+}
+#[must_use]
+pub fn format_id(id: i64) -> String {
+    format!("chg_{id:04}")
+}
+/// Parse a change ID.
+/// # Errors
+/// Returns an error if the ID is invalid.
+pub fn parse_id(s: &str) -> Result<i64> {
+    s.strip_prefix("chg_")
+        .unwrap_or(s)
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| Error::Usage("invalid change ID".into()))
+}
+
+fn pending(c: &NewChange) -> Change {
+    Change {
+        id: 0,
+        created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        trace_id: Uuid::new_v4().simple().to_string(),
+        new: c.clone(),
+        finish: Finish {
+            outcome: Outcome::Pending,
+            after: None,
+            side_effects: vec![],
+            error: None,
+        },
+        state_only: false,
+        expected_before: None,
+        expected_after: None,
+    }
+}
+fn insert(conn: &Connection, change: &Change) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO changes(controller,kind,outcome,record) VALUES (?1,?2,?3,?4)",
+        params![
+            change.new.scope.controller,
+            change.new.kind.as_str(),
+            change.finish.outcome.as_str(),
+            encode(change)?
+        ],
+    )
+    .map_err(storage)?;
+    Ok(conn.last_insert_rowid())
+}
+pub(super) fn read(conn: &Connection, id: i64) -> Result<Option<Change>> {
+    let record = conn
+        .query_row("SELECT record FROM changes WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    record
+        .map(|record| {
+            let mut c: Change = decode(&record)?;
+            c.id = id;
+            Ok(c)
+        })
+        .transpose()
+}
+fn list(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Change>> {
+    let mut stmt = conn.prepare(sql).map_err(storage)?;
+    let rows = stmt
+        .query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(storage)?;
+    rows.map(|row| {
+        let (id, record) = row.map_err(storage)?;
+        let mut c: Change = decode(&record)?;
+        c.id = id;
+        Ok(c)
+    })
+    .collect()
+}
+impl Store {
+    /// Persist a pending change.
+    /// # Errors
+    /// Returns an error if storage fails.
+    pub fn insert_pending(&self, c: &NewChange) -> Result<i64> {
+        insert(&*self.lock()?, &pending(c))
+    }
+    /// Settle a change and update expected state atomically.
+    /// # Errors
+    /// Returns an error if the change is missing, invalid or storage fails.
+    pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
+        if f.outcome == Outcome::Pending {
+            return Err(Error::Storage(
+                "cannot finish a change with a pending outcome".into(),
+            ));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut c = read(&tx, id)?.ok_or_else(|| Error::Storage("change not found".into()))?;
+        if matches!(c.finish.outcome, Outcome::Succeeded | Outcome::Failed) {
+            return Err(Error::Storage("change already settled".into()));
+        }
+        c.finish = f.clone();
+        if f.outcome == Outcome::Succeeded {
+            expected::apply(&tx, &mut c)?;
+        }
+        tx.execute(
+            "UPDATE changes SET outcome=?1,record=?2 WHERE id=?3",
+            params![f.outcome.as_str(), encode(&c)?, id],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+    /// Record a change to expected state alone.
+    /// # Errors
+    /// Returns an error if the resource ID is missing or storage fails.
+    pub fn record_state_only(&self, c: &NewChange, settings: &Settings) -> Result<i64> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut change = pending(c);
+        change.state_only = true;
+        change.finish.outcome = Outcome::Succeeded;
+        expected::state_only(&tx, &mut change, settings)?;
+        let id = insert(&tx, &change)?;
+        tx.commit().map_err(storage)?;
+        Ok(id)
+    }
+    /// Read a change by ID.
+    /// # Errors
+    /// Returns an error if storage fails.
+    pub fn change(&self, id: i64) -> Result<Option<Change>> {
+        read(&*self.lock()?, id)
+    }
+    /// List matching changes newest first.
+    /// # Errors
+    /// Returns an error if storage fails.
+    pub fn changes(&self, f: &ChangeFilter) -> Result<Vec<Change>> {
+        list(
+            &*self.lock()?,
+            "SELECT id,record FROM changes WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR outcome=?2) ORDER BY id DESC LIMIT ?3",
+            params![
+                f.kind.map(Kind::as_str),
+                f.outcome.map(Outcome::as_str),
+                f.limit
+            ],
+        )
+    }
+    /// List pending or unknown changes for a controller.
+    /// # Errors
+    /// Returns an error if storage fails.
+    pub fn unsettled(&self, controller: &str) -> Result<Vec<Change>> {
+        list(
+            &*self.lock()?,
+            "SELECT id,record FROM changes WHERE controller=?1 AND outcome IN ('pending','unknown') ORDER BY id DESC",
+            [controller],
+        )
+    }
+}

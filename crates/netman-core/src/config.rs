@@ -1,0 +1,243 @@
+use crate::error::{Error, Result};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use url::Url;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub default_controller: Option<String>,
+    pub controllers: BTreeMap<String, ControllerConfig>,
+    pub telemetry: Option<TelemetryConfig>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerConfig {
+    pub vendor: String,
+    pub url: Url,
+    #[serde(default = "default_site")]
+    pub site: String,
+    pub api_key_secret: String,
+    pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_insecure: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub endpoint: Url,
+    pub stream: String,
+    pub auth_header_secret: String,
+}
+fn default_site() -> String {
+    "default".into()
+}
+fn valid_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+}
+impl Config {
+    /// Parse and validate configuration.
+    /// # Errors
+    /// Returns an error for invalid configuration.
+    pub fn parse(text: &str) -> Result<Self> {
+        let c: Self = toml::from_str(text).map_err(|e: toml::de::Error| {
+            let line = e.span().map_or(1, |span| {
+                text.as_bytes()[..span.start.min(text.len())]
+                    .split(|&byte| byte == b'\n')
+                    .count()
+            });
+            Error::Config(format!("invalid configuration at line {line}"))
+        })?;
+        for controller in c.controllers.values() {
+            if !controller.url.username().is_empty() || controller.url.password().is_some() {
+                return Err(Error::Config(
+                    "controller URL must not contain credentials; use api_key_secret".into(),
+                ));
+            }
+            if !valid_url(&controller.url) {
+                return Err(Error::Config(
+                    "controller URL must be HTTP or HTTPS with a host".into(),
+                ));
+            }
+            if controller.ca_file.is_some() && controller.tls_insecure {
+                return Err(Error::Config(
+                    "ca_file and tls_insecure cannot both be set".into(),
+                ));
+            }
+        }
+        if let Some(telemetry) = &c.telemetry {
+            if !telemetry.endpoint.username().is_empty() || telemetry.endpoint.password().is_some()
+            {
+                return Err(Error::Config(
+                    "telemetry endpoint must not contain credentials; use auth_header_secret"
+                        .into(),
+                ));
+            }
+            if !valid_url(&telemetry.endpoint) {
+                return Err(Error::Config(
+                    "telemetry endpoint must be HTTP or HTTPS with a host".into(),
+                ));
+            }
+        }
+        Ok(c)
+    }
+    /// Read and parse configuration.
+    /// # Errors
+    /// Returns an error if the file cannot be read or is invalid.
+    pub fn load(p: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(p).map_err(|e| Error::Config(e.to_string()))?;
+        Self::parse(&text)
+    }
+    /// Select a controller by name or default.
+    /// # Errors
+    /// Returns an error when no unambiguous selection exists.
+    pub fn controller(&self, name: Option<&str>) -> Result<(&str, &ControllerConfig)> {
+        let selected = name
+            .or(self.default_controller.as_deref())
+            .or_else(|| {
+                if self.controllers.len() == 1 {
+                    self.controllers.keys().next().map(String::as_str)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| Error::Config("no default controller selected".into()))?;
+        self.controllers
+            .get_key_value(selected)
+            .map(|(k, v)| (k.as_str(), v))
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "unknown controller {selected}; known controllers: {}",
+                    self.controllers
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SAMPLE: &str = r#"default_controller = "home"
+
+[controllers.home]
+vendor = "unifi"
+url = "https://example.invalid"
+site = "default"
+api_key_secret = "home-api-key"
+# ca_file = "/path/to/controller-ca.pem"
+# tls_insecure = true
+
+[telemetry]
+enabled = true
+endpoint = "https://telemetry.example.invalid/api/default"
+stream = "netman"
+auth_header_secret = "otlp-auth"
+"#;
+    #[test]
+    fn validation_and_defaults() {
+        let no_site = SAMPLE.replace("site = \"default\"\n", "");
+        assert_eq!(
+            Config::parse(&no_site)
+                .unwrap()
+                .controller(None)
+                .unwrap()
+                .1
+                .site,
+            "default"
+        );
+        let bad_url = SAMPLE.replace("https://example.invalid", "ftp://example.invalid");
+        assert!(Config::parse(&bad_url).is_err());
+        let bad_endpoint = SAMPLE.replace(
+            "https://telemetry.example.invalid/api/default",
+            "file:///tmp/test",
+        );
+        assert!(Config::parse(&bad_endpoint).is_err());
+        let bad_tls = SAMPLE
+            .replace(
+                "# ca_file = \"/path/to/controller-ca.pem\"",
+                "ca_file = \"/tmp/ca\"",
+            )
+            .replace("# tls_insecure = true", "tls_insecure = true");
+        assert!(Config::parse(&bad_tls).is_err());
+    }
+    #[test]
+    fn url_credentials_are_rejected_without_echoing_them() {
+        for (url, field, secret) in [
+            (
+                "https://example.invalid",
+                "controller URL",
+                "api_key_secret",
+            ),
+            (
+                "https://telemetry.example.invalid/api/default",
+                "telemetry endpoint",
+                "auth_header_secret",
+            ),
+        ] {
+            for userinfo in [
+                "invented-user",
+                ":invented-password",
+                "invented-user:invented-password",
+            ] {
+                let replacement = url.replace("https://", &format!("https://{userinfo}@"));
+                let error = Config::parse(&SAMPLE.replace(url, &replacement))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(field));
+                assert!(error.contains(secret));
+                assert!(!error.contains("invented-user"));
+                assert!(!error.contains("invented-password"));
+                assert!(!error.contains(url));
+            }
+        }
+    }
+    #[test]
+    fn invalid_values_are_not_echoed() {
+        let text = SAMPLE.replace("enabled = true", "enabled = \"invented-secret\"");
+        assert!(
+            !Config::parse(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("invented-secret")
+        );
+    }
+    #[test]
+    fn sample_config_parses() {
+        let c = Config::parse(SAMPLE).unwrap();
+        let (name, home) = c.controller(None).unwrap();
+        assert_eq!(
+            (name, home.vendor.as_str(), home.site.as_str()),
+            ("home", "unifi", "default")
+        );
+        assert!(!home.tls_insecure);
+    }
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let s = SAMPLE.replace("[telemetry]", "api_key = \"x\"\n[telemetry]");
+        assert!(Config::parse(&s).unwrap_err().to_string().contains("line"));
+    }
+    #[test]
+    fn unknown_controller_lists_known_ones() {
+        let c = Config::parse(SAMPLE).unwrap();
+        let e = c.controller(Some("lab")).unwrap_err().to_string();
+        assert!(e.contains("lab") && e.contains("home"));
+    }
+    #[test]
+    fn single_controller_needs_no_default() {
+        let c = Config::parse(&SAMPLE.replace("default_controller = \"home\"", "")).unwrap();
+        assert!(c.controller(None).is_ok());
+    }
+    #[test]
+    fn secret_references_are_parsed() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.controller(None).unwrap().1.api_key_secret, "home-api-key");
+        assert_eq!(c.telemetry.unwrap().auth_header_secret, "otlp-auth");
+    }
+}
