@@ -90,7 +90,7 @@ crates/netman/src/
 
 ---
 
-**Progress:** Tasks 1 to 4 are finished. Next is Task 5.
+**Progress:** Tasks 1 to 4 are finished. Next is Task 4b.
 
 ### Task 1: Workspace, paths and config
 
@@ -226,7 +226,7 @@ pub fn changes(c: &[FieldChange], schema: &KindSchema) -> Vec<FieldChange>;
 #[test] fn hidden_changes_still_show_as_changed() { /* x_pass a->b: both sides Some("[redacted]"), entry kept */ }
 ```
 
-- [x] **Step 2: Run** `cargo test -p netman-core diff redact`. Expected: FAIL to compile.
+- [x] **Step 2: Run** `cargo test -p netman-core diff` and `cargo test -p netman-core redact`. Expected: FAIL to compile.
 - [x] **Step 3: Implement.** Diff works on top-level keys: nested values are compared whole with `same`, which recurses. Redaction applies `secret` patterns to keys at every depth.
 - [x] **Step 4: Run** the tests and clippy. Expected: PASS.
 - [x] **Step 5: Commit** `feat: add resource model, diff and redaction`
@@ -384,6 +384,69 @@ pub fn parse_id(s: &str) -> Result<i64>;    // accepts "chg_0142" and "142"
 
 ---
 
+### Task 4b: Revoke removed keys fully, and review fixes
+
+**Files:**
+- Create: `crates/netman-service/src/database.rs`
+- Modify: `crates/netman-service/src/{lib,vault}.rs`, `crates/netman-core/src/store.rs`, `crates/netman-core/src/store/{changes,tests}.rs`
+
+**Why:** removing a YubiKey must also change the database key. Otherwise the removed key, an old copy of `config.toml.age` and a later copy of `netman.db` still open new records.
+
+**Interfaces:**
+
+```rust
+// netman-core store.rs
+impl Store { pub fn change_key(&self, new: &DbKey) -> Result<()>; }
+Origin { pub pid: u32, .. }                         // next to os_user; the socket peer's process ID
+
+// netman-service vault.rs
+impl Vault {
+    pub fn next_db_key(&self) -> Option<Zeroizing<[u8; 32]>>;  // Some while a change is unfinished
+    pub fn finish_db_key_change(&mut self) -> Result<()>;      // next becomes current; no-op when None
+}
+// remove_key also generates the next database key, in the same ciphertext write that drops the recipient.
+
+// netman-service database.rs
+pub fn open(vault: &mut Vault, path: &Path) -> Result<Store>;                       // completes an unfinished change first
+pub fn remove_key(vault: &mut Vault, store: &Store, serial: u32) -> Result<()>;     // removes, changes the database key, finishes
+```
+
+**Order of a removal.** Each step must be safe to stop after:
+1. `keys.toml` without the key (as today).
+2. `config.toml.age` encrypted only to the remaining keys, holding the current and the next database key. The next key must never be in a file the removed key can open.
+3. The database is changed to the next key: every page, with no readable old-key data left in `netman.db-wal`.
+4. `config.toml.age` with the next key as the current one.
+
+`open` tries the current key, then the next key if there is one, then finishes steps 3 and 4. A second removal while a change is unfinished finishes the first change before starting its own. A wrong key must still never alter the file.
+
+**Review fixes in the same area:**
+- Sealed and listed keys are matched by `recipient` only. Editing a label in `keys.toml` neither blocks saves nor drops a key; encryption uses the sealed entry. The guard for the unlocking key also compares recipients.
+- `remove_key` for a serial that is gone from `keys.toml` but still sealed (an interrupted removal) completes the removal. An unknown serial is still an error.
+- `Store::open` also refuses symlinked or non-regular `-wal` and `-shm` files and sets existing ones to 0600 before SQLite opens them. It never deletes a WAL.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+// store
+#[test] fn change_key_keeps_records_and_locks_out_the_old_key() { /* records intact; new key opens; old key gets the wrong-key error, on the file and on a copy of db + wal taken right after change_key */ }
+#[test] fn existing_sidecars_become_private_and_keep_committed_data() { /* restored db + nonempty wal at 0644: 0600 after open, committed row present */ }
+#[test] fn sidecar_symlink_is_refused() {}
+#[test] fn origin_keeps_the_process_id() {}
+// vault and database
+#[test] fn removed_key_with_old_config_cannot_open_the_new_database() { /* old ciphertext copy + removed identity -> old database key -> Store::open on the current db fails */ }
+#[test] fn removal_recovers_after_each_step() { /* build the on-disk state after steps 1, 2 and 3; database::open with the remaining key succeeds, records are intact, next_db_key() is None, and the removed key opens nothing new. After step 1 alone, retrying remove_key completes it */ }
+#[test] fn failed_database_change_can_be_retried() {}
+#[test] fn second_removal_finishes_the_first() {}
+#[test] fn relabelled_key_still_saves_and_keeps_every_recipient() { /* label edited in keys.toml after unlock; set_secret and add_key keep both old keys able to decrypt */ }
+```
+
+- [ ] **Step 2: Run** the new tests. Expected: FAIL.
+- [ ] **Step 3: Implement.** Use SQLCipher's rekey with a raw key. Check by test that it works with WAL; if it needs another journal mode, switch for the change and switch back, and say so in the report. If it cannot be done safely in place, stop and report rather than inventing a copy scheme. Update existing tests whose behaviour this brief changes, and list them in the report.
+- [ ] **Step 4: Run** the full check. Expected: PASS.
+- [ ] **Step 5: Commit** `feat: change the database key when a YubiKey is removed`
+
+---
+
 ### Task 5: Catalog, adapter trait and read service
 
 **Files:**
@@ -453,7 +516,7 @@ impl Engine {
 #[tokio::test] async fn unknown_input_is_a_usage_error() { /* {"vlna":3}: Usage containing "vlna" */ }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p netman-core catalog engine`. Expected: FAIL to compile.
+- [ ] **Step 2: Run** `cargo test -p netman-core catalog` and `cargo test -p netman-core engine`. Expected: FAIL to compile.
 - [ ] **Step 3: Implement.** Catalog entries: `list` and `show` for all eleven kinds; the last three under group `unifi firewall-policies`, `unifi firewall-zones` and `unifi acl-rules`; `networks` create, update and delete; `changes` list and show; `undo`; `config check`. `show`, `update` and `delete` take a required `target`.
   - Network inputs: `name` Text, `vlan` Int, `subnet` Text ("gateway address and prefix, such as 192.168.50.1/24"), `dhcp` Bool, `dhcp_start` Text, `dhcp_stop` Text, `enabled` Bool, and `settings` Object (other vendor settings). `name` is required for create.
   - `input_schema` adds `dry_run`, `force` and `reason` to Config operations and `overwrite` to undo, and sets `additionalProperties: false`.
@@ -567,6 +630,7 @@ async fn wrong_version_says_to_restart_the_service() {}
 async fn bad_json_oversize_and_half_messages_do_not_stop_the_service() {}
 async fn config_set_reconnects_with_the_new_settings() {}
 async fn responses_never_contain_a_secret() { /* run every Admin request with secret "hunter2" */ }
+async fn removing_the_unlocking_key_from_enrolment_ends_the_session() { /* KeyRemove of the key in use, still plugged in: replies, then exits */ }
 ```
 
 - [ ] **Step 2: Run** `cargo test -p netman-service --test service`. Expected: FAIL to compile.

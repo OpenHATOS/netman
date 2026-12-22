@@ -88,7 +88,7 @@ This follows the approach of an earlier project: an age identity held in a PIV s
 - **`keys.toml`** lists the enrolled keys: serial, slot, label, and the public age identity and recipient. It holds no secrets.
 - **`config.toml.age`** holds the config text, the named secrets and a random 256-bit database key, encrypted to every enrolled key. It also holds its own copy of the enrolled key list. netman encrypts only to keys that are in both lists, so a key added to a copy of `keys.toml` never gains access. Such keys are reported.
 - **`netman.db`** is encrypted with SQLCipher using that database key.
-- `netman key add`, `key list` and `key remove` manage keys. Adding or removing one encrypts the config again for the new set, writing a new file and swapping it in. The last key cannot be removed. Removing a key does not protect old backups that key could open, and the command says so.
+- `netman key add`, `key list` and `key remove` manage keys. Adding or removing one encrypts the config again for the new set, writing a new file and swapping it in. The last key cannot be removed. Removing a key also gives the database a new key, so the removed key cannot open later copies of it. If this is interrupted, netman finishes it the next time it opens the database. Removal does not protect old backups that key could open, or secrets it could already read. The command says so and advises replacing the controller's API key if the YubiKey was lost.
 
 **What this protects.** A stolen disk or backup is unreadable without a YubiKey, and netman stops when the key is pulled out.
 
@@ -159,7 +159,7 @@ Resources are named by display name or ID. If a name matches more than one resou
 | Encrypted database | `$XDG_DATA_HOME/netman/netman.db`, default `~/.local/share/netman/netman.db` |
 | Socket | `$XDG_RUNTIME_DIR/netman/netman.sock` |
 
-The data directory is used because the change log and expected state must last. Directories are created with mode 0700 and files with 0600. A backup needs the first three files and an enrolled YubiKey. `--config-dir`, `--db` and `--socket` override the paths for tests.
+The data directory is used because the change log and expected state must last. Directories are created with mode 0700 and files with 0600. A backup needs the first three files and an enrolled YubiKey. Stop the service before copying `netman.db`, or recent changes still in `netman.db-wal` can be missing from the copy. `--config-dir`, `--db` and `--socket` override the paths for tests.
 
 ```toml
 default_controller = "home"
