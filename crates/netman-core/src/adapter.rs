@@ -24,6 +24,10 @@ pub trait Adapter: Send + Sync {
     async fn info(&self) -> Result<ControllerInfo, VendorError>;
     async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError>;
     async fn get(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError>;
+    /// Whether this resource is expected to have a separate official detail record.
+    fn expects_official_detail(&self, _resource: &Resource) -> bool {
+        false
+    }
     /// Read the primary resource without optional detail enrichment for write verification.
     async fn get_for_write(&self, kind: Kind, id: &str) -> Result<Option<Resource>, VendorError> {
         self.get(kind, id).await

@@ -697,11 +697,12 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
         };
         let settings = json!({"domain_name":domain,"ipv6_ra_priority":priority});
         check();
-        self.write(
+        let updated = self.write(
             "networks_update",
             json!({"target":id,"settings":settings}),
             false,
         );
+        require_update_readback(&updated, id);
         let configured = self.owned_live(id);
         for (key, value) in settings.as_object().unwrap() {
             assert!(
@@ -715,6 +716,7 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             json!({"target":id,"vlan":next_vlan}),
             false,
         );
+        require_update_readback(&updated, id);
         let effects = updated["side_effects"]
             .as_array()
             .expect("missing side_effects");
@@ -723,7 +725,6 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             .map(|effect| string(effect, "path"))
             .collect();
         assert!(paths.is_empty(), "VLAN update side effects: {paths:?}");
-        assert!(updated["resource_id"] == id, "missing update read-back ID");
         let current = self.owned_live(id);
         assert!(
             current["settings"]["vlan"] == next_vlan,
@@ -736,11 +737,12 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             );
         }
         check();
-        self.write(
+        let undone = self.write(
             "undo",
             json!({"target":string(&updated,"change_id")}),
             false,
         );
+        require_update_readback(&undone, id);
         let restored = self.owned_live(id);
         assert!(
             restored["settings"]["vlan"] == vlan,
@@ -792,6 +794,14 @@ impl<F: FnMut(&str, Value, Duration) -> Reply> Run<'_, F> {
             );
         }
     }
+}
+
+fn require_update_readback(response: &Value, id: &str) {
+    assert!(response["resource"]["id"] == id, "missing update read-back");
+    assert!(
+        response["warnings"].as_array().is_some_and(Vec::is_empty),
+        "update returned warnings"
+    );
 }
 
 fn shell_quote(text: &str) -> String {

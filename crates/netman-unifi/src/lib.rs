@@ -150,6 +150,9 @@ impl Adapter for UnifiAdapter {
         }
         Ok(Some(r))
     }
+    fn expects_official_detail(&self, resource: &Resource) -> bool {
+        kinds::official_detail(resource).is_some()
+    }
     async fn get_for_write(
         &self,
         kind: Kind,
@@ -205,5 +208,31 @@ impl Adapter for UnifiAdapter {
             return Ok(GuardFinding::Protected(error.message));
         }
         Ok(guard::check(&self.client, &self.controller, self.local_ip, planned).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_detail_retry_delays() {
+        let cfg = ControllerConfig {
+            vendor: "unifi".into(),
+            url: "http://127.0.0.1:9".parse().unwrap(),
+            site: "default".into(),
+            api_key_secret: "test-reference".into(),
+            ca_file: None,
+            tls_insecure: false,
+        };
+        let adapter = UnifiAdapter::connect(&cfg, "invented-key".into()).unwrap();
+        assert_eq!(
+            adapter.detail_retry_delays,
+            [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_secs(1)
+            ]
+        );
     }
 }

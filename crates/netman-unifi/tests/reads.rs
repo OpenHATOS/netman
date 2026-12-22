@@ -691,7 +691,10 @@ async fn official_detail_retry_and_fallback() {
             .get(Kind::Networks, "ext")
             .await;
         if status == 404 {
-            assert!(result.unwrap().unwrap().official.is_none());
+            let resource = result.unwrap().unwrap();
+            assert_eq!(resource.id, "ext");
+            assert_eq!(resource.name, "lab");
+            assert!(resource.official.is_none());
         } else {
             assert!(
                 result

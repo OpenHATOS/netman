@@ -270,3 +270,25 @@ pub fn error(failure: &Failure, json_output: bool) {
     };
     let _ = writeln!(io::stderr().lock(), "{text}");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_create_resource_prints_id() {
+        let mut value = json!({"status":"changed","group":"networks","resource":null,"resource_id":"invented-id","changes":[{"path":"name","before":null,"after":"Mock network"}]});
+        assert!(
+            change_text(&value)
+                .unwrap()
+                .lines()
+                .any(|line| line == "resource invented-id")
+        );
+        value["changes"] = json!([{"path":"vlan","before":20,"after":30}]);
+        assert!(
+            !change_text(&value)
+                .unwrap()
+                .contains("resource invented-id")
+        );
+    }
+}

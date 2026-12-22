@@ -303,7 +303,7 @@ async fn live_sequence_mock_failures() {
                         match tool {
                             "networks_create" => {
                                 test_name = inputs["name"].as_str().unwrap().into();
-                                test_id = response["resource"]["id"].as_str().unwrap().into();
+                                test_id = response["resource_id"].as_str().unwrap().into();
                             }
                             "networks_update" => {
                                 updates += 1;
@@ -911,4 +911,238 @@ async fn live_sequence_handles_delayed_official_details() {
             if succeeds { 2 } else { 1 }
         );
     }
+}
+
+#[tokio::test]
+async fn live_rejects_missing_update_readback_and_cleans_up() {
+    for failed_write in [2, 1, 3] {
+        let (f, mock, records, _task) = live_console(false).await;
+        let before = records.lock().unwrap().clone();
+        let fail_read = Arc::new(AtomicBool::new(false));
+        let state = records.clone();
+        let flag = fail_read.clone();
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/api/s/default/rest/networkconf"))
+            .respond_with(move |_: &wiremock::Request| {
+                if flag.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(500)
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"meta":{"rc":"ok"},"data":*state.lock().unwrap()}))
+                }
+            })
+            .with_priority(1)
+            .mount(&mock)
+            .await;
+        let state = records.clone();
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = writes.clone();
+        let fail_after_write = fail_read.clone();
+        Mock::given(method("PUT"))
+            .and(path_regex(
+                "/proxy/network/api/s/default/rest/networkconf/.*",
+            ))
+            .respond_with(move |request: &wiremock::Request| {
+                let id = request.url.path_segments().unwrap().next_back().unwrap();
+                let mut state = state.lock().unwrap();
+                let resource = state.iter_mut().find(|r| r["_id"] == id).unwrap();
+                let patch: Value = request.body_json().unwrap();
+                resource
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(patch.as_object().unwrap().clone());
+                if count.fetch_add(1, Ordering::SeqCst) + 1 == failed_write {
+                    fail_after_write.store(true, Ordering::SeqCst);
+                }
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"meta":{"rc":"ok"},"data":[resource]}))
+            })
+            .with_priority(1)
+            .mount(&mock)
+            .await;
+        let socket = f.socket();
+        let result = tokio::task::spawn_blocking(move || {
+            live::run_with(
+                &socket,
+                |tool, inputs, timeout| {
+                    let response = live::socket_call(&socket, tool, inputs, timeout);
+                    if fail_read.swap(false, Ordering::SeqCst) {
+                        let response = response.as_ref().expect("write response");
+                        assert!(response["resource"].is_null());
+                        assert!(
+                            response["warnings"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!("Read-back failed; side effects are unknown"))
+                        );
+                    }
+                    response
+                },
+                &AtomicBool::new(false),
+                |_| {},
+                |_| {},
+            );
+        })
+        .await;
+        let error = result
+            .expect_err("missing update read-back was accepted")
+            .into_panic();
+        assert_eq!(
+            error
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| error.downcast_ref::<String>().map(String::as_str)),
+            Some("missing update read-back")
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), failed_write);
+        assert_eq!(*records.lock().unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn live_missing_official_detail_withholds_vendor_message() {
+    let (f, mock, _records, task) = live_console(false).await;
+    let invented = ["official", "only", "fictional"].join("-");
+    Mock::given(method("GET"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-1/networks/overlap-external",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let message = format!("refused {invented}");
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("PUT"))
+        .and(path(
+            "/proxy/network/api/s/default/rest/networkconf/overlap",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            let status = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                400
+            } else {
+                500
+            };
+            ResponseTemplate::new(status)
+                .set_body_json(json!({"meta":{"rc":"error","msg":message}}))
+        })
+        .with_priority(1)
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let o = f
+        .cli(&["networks", "update", "overlap-external", "--vlan", "30"])
+        .await;
+    assert!(!o.status.success());
+    let output = format!("{}{}", super::stdout(&o), super::stderr(&o));
+    assert!(!output.contains(&invented));
+    assert!(output.contains("HTTP 400: controller message withheld"));
+    let mut mcp = super::start_write_mcp(&f).await;
+    let result = mcp
+        .call(
+            "networks_update",
+            json!({"target":"overlap-external","vlan":30}),
+        )
+        .await;
+    assert_eq!(result["isError"], true);
+    assert!(!result.to_string().contains(&invented));
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        "outcome_unknown"
+    );
+    let warnings = result["structuredContent"]["error"]["details"]["warnings"]
+        .as_array()
+        .unwrap();
+    assert!(warnings.contains(&json!("HTTP 500: controller message withheld")));
+    mcp.close().await;
+    assert!(matches!(f.admin(Admin::Stop).await, WireResponse::Ok(_)));
+    task.await.unwrap().unwrap();
+    let vault = super::Vault::unlock(&f.options.paths, f.source.as_ref()).unwrap();
+    let store = netman_core::store::Store::open(
+        &f.options.db,
+        &netman_core::store::DbKey::from_bytes(*vault.db_key()),
+    )
+    .unwrap();
+    for (id, message) in [
+        (1, "HTTP 400: controller message withheld"),
+        (2, "HTTP 500: controller message withheld"),
+    ] {
+        assert_eq!(
+            store.change(id).unwrap().unwrap().finish.error.as_deref(),
+            Some(message)
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_unknown_update_settles_without_official_detail() {
+    let (f, mock, records, _task) = live_console(false).await;
+    let sent = Arc::new(AtomicBool::new(false));
+    let flag = sent.clone();
+    Mock::given(method("GET"))
+        .and(path(
+            "/proxy/network/integration/v1/sites/site-1/networks/overlap-external",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            if flag.load(Ordering::SeqCst) {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":"overlap-external","name":"Mock overlap"}))
+            }
+        })
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let state = records.clone();
+    let flag = sent.clone();
+    Mock::given(method("PUT"))
+        .and(path(
+            "/proxy/network/api/s/default/rest/networkconf/overlap",
+        ))
+        .respond_with(move |request: &wiremock::Request| {
+            let patch: Value = request.body_json().unwrap();
+            state
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["_id"] == "overlap")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            flag.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(500)
+        })
+        .with_priority(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let flag = sent.clone();
+    let state = records.clone();
+    let recovered = Arc::new(AtomicBool::new(false));
+    let read_ready = recovered.clone();
+    Mock::given(method("GET"))
+        .and(path("/proxy/network/api/s/default/rest/networkconf"))
+        .respond_with(move |_: &wiremock::Request| {
+            if flag.load(Ordering::SeqCst) && !read_ready.load(Ordering::SeqCst) {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"meta":{"rc":"ok"},"data":*state.lock().unwrap()}))
+            }
+        })
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let o = f
+        .cli(&["networks", "update", "overlap-external", "--vlan", "30"])
+        .await;
+    assert_eq!(o.status.code(), Some(5));
+    recovered.store(true, Ordering::SeqCst);
+    let o = f.cli(&["--json", "changes", "show", "chg_0001"]).await;
+    assert!(o.status.success());
+    let change: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(change["finish"]["outcome"], "succeeded");
+    assert_eq!(change["finish"]["after"]["settings"]["vlan"], 30);
 }

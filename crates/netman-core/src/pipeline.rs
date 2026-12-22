@@ -243,7 +243,23 @@ fn result_not_stored(id: i64) -> Error {
         change_id: format_id(id),
     }
 }
-fn vendor_message(message: String, secrets: &[String], short: &[String]) -> String {
+fn vendor_message(
+    message: String,
+    secrets: &[String],
+    short: &[String],
+    detail_missing: bool,
+) -> String {
+    if detail_missing {
+        // Values unique to the unavailable detail could appear in a vendor message.
+        return message
+            .strip_prefix("HTTP ")
+            .and_then(|message| message.get(..3))
+            .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or_else(
+                || "controller message withheld".into(),
+                |status| format!("HTTP {status}: controller message withheld"),
+            );
+    }
     // A short string is only sensitive when it appears as a whole word.
     if short.iter().any(|secret| {
         message.match_indices(secret).any(|(start, matched)| {
@@ -260,8 +276,13 @@ fn vendor_message(message: String, secrets: &[String], short: &[String]) -> Stri
         scrub(message, secrets)
     }
 }
-fn sanitized_error(mut e: VendorError, secrets: &[String], short: &[String]) -> Error {
-    e.message = vendor_message(e.message, secrets, short);
+fn sanitized_error(
+    mut e: VendorError,
+    secrets: &[String],
+    short: &[String],
+    detail_missing: bool,
+) -> Error {
+    e.message = vendor_message(e.message, secrets, short, detail_missing);
     Error::Vendor(e)
 }
 
@@ -403,7 +424,7 @@ impl Engine {
         } else {
             let after = self
                 .adapter
-                .get(c.kind, c.vendor_id.as_deref().unwrap_or_default())
+                .get_for_write(c.kind, c.vendor_id.as_deref().unwrap_or_default())
                 .await?;
             let after = after.map(|r| clean_resource(r, self.schema(c.kind)));
             let success = if c.action == Action::Delete {
@@ -585,7 +606,14 @@ impl Engine {
                 .adapter
                 .get(i.kind, &target.id)
                 .await
-                .map_err(|e| sanitized_error(e, &secrets, &short))?
+                .map_err(|e| {
+                    sanitized_error(
+                        e,
+                        &secrets,
+                        &short,
+                        target.official.is_none() && self.adapter.expects_official_detail(target),
+                    )
+                })?
                 .map(|r| clean_resource(r, schema));
             if found.is_none() {
                 if undo
@@ -626,6 +654,9 @@ impl Engine {
                 true,
             );
         }
+        let detail_missing = before.as_ref().is_some_and(|resource| {
+            resource.official.is_none() && self.adapter.expects_official_detail(resource)
+        });
         let empty = Settings::new();
         let live = before.as_ref().map_or(&empty, |r| &r.settings);
         collect_secrets(
@@ -701,7 +732,7 @@ impl Engine {
                 patch: &send_patch,
             })
             .await
-            .map_err(|e| sanitized_error(e, &secrets, &short))?;
+            .map_err(|e| sanitized_error(e, &secrets, &short, detail_missing))?;
         if c.action == Action::Update
             && send_patch.is_empty()
             && !matches!(guard, GuardFinding::Protected(_))
@@ -732,22 +763,24 @@ impl Engine {
             GuardFinding::Safe => {}
             GuardFinding::Protected(reason) => {
                 return Err(Error::Protected {
-                    reason: vendor_message(reason, &secrets, &short),
+                    reason: vendor_message(reason, &secrets, &short, detail_missing),
                 });
             }
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
                     .into_iter()
-                    .map(|r| vendor_message(r, &secrets, &short))
+                    .map(|r| vendor_message(r, &secrets, &short, detail_missing))
                     .collect();
                 if !o.force && !o.dry_run {
                     return Err(Error::Refused { reasons });
                 }
                 result.warnings.extend(reasons);
             }
-            GuardFinding::PathUnknown(reason) => result
-                .warnings
-                .push(vendor_message(reason, &secrets, &short)),
+            GuardFinding::PathUnknown(reason) => {
+                result
+                    .warnings
+                    .push(vendor_message(reason, &secrets, &short, detail_missing));
+            }
         }
         if o.dry_run {
             result.status = Status::DryRun;
@@ -758,7 +791,7 @@ impl Engine {
                 .adapter
                 .list(c.kind)
                 .await
-                .map_err(|e| sanitized_error(e, &secrets, &short))?
+                .map_err(|e| sanitized_error(e, &secrets, &short, detail_missing))?
                 .into_iter()
                 .map(|r| r.id)
                 .collect();
@@ -822,7 +855,7 @@ impl Engine {
                 }
             }
             Err(mut error) => {
-                error.message = vendor_message(error.message, &secrets, &short);
+                error.message = vendor_message(error.message, &secrets, &short, detail_missing);
                 if error.delivery != Delivery::Unknown {
                     self.store
                         .finish(
