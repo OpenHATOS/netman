@@ -1091,7 +1091,8 @@ async fn post_write_official_detail_is_kept() {
             // The new value contains the old one, so redaction must replace the longer first.
             let invented = if after { "invented-0-longer" } else { "invented-0" };
             if after && fail { return ResponseTemplate::new(status); }
-            ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented,"note":format!("uses {invented}")}))
+            let short = if after { ["p", "in"].concat() } else { ["k", "ey"].concat() };
+            ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented,"token":short,"note":format!("uses {invented} {short} pinwheel")}))
         }).mount(&s).await;
         Mock::given(method("PUT"))
             .and(path(format!("{LEGACY}/internal-42")))
@@ -1136,32 +1137,27 @@ async fn post_write_official_detail_is_kept() {
                 history["items"][0]["new"]["before"]["official"]["officialOnly"],
                 false
             );
+            let changes = result["official_changes"].as_array().unwrap();
             assert_eq!(after["official"]["privateKey"], "[redacted]");
-            assert!(
-                result["official_changes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d["path"] == "privateKey"
-                        && d["before"] == "[redacted]"
-                        && d["after"] == "[redacted]")
+            assert_eq!(
+                after["official"]["note"],
+                "uses [redacted] [redacted] pinwheel"
             );
+            assert_eq!(
+                result["resource"]["official"]["note"],
+                "uses [redacted] [redacted] pinwheel"
+            );
+            assert!(changes.iter().any(|d| d["path"] == "privateKey"
+                && d["before"] == "[redacted]"
+                && d["after"] == "[redacted]"));
             assert!(
-                result["official_changes"]
-                    .as_array()
-                    .unwrap()
+                changes
                     .iter()
                     .any(|d| d["path"] == "officialOnly" && d["after"] == true)
             );
-            assert!(
-                result["official_changes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d["path"] == "note"
-                        && d["before"] == "uses [redacted]"
-                        && d["after"] == "uses [redacted]")
-            );
+            assert!(changes.iter().any(|d| d["path"] == "note"
+                && d["before"] == "uses [redacted] [redacted] pinwheel"
+                && d["after"] == "uses [redacted] [redacted] pinwheel"));
             assert_official_undo(&engine, &s, &result).await;
         }
     }

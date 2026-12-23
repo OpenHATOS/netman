@@ -1526,7 +1526,12 @@ async fn undo_late_settlement_does_not_restore_unknown_side_effects() {
 async fn undo_recreates_with_stored_secret_but_hides_it_in_result() {
     let (e, f, _dir) = setup();
     let secret = "invented-test-value";
-    f.replace_settings("a", settings(json!({"name":"Alpha","secret":secret})));
+    let short = ["p", "in"].concat();
+    let note = format!("{secret} {short} pinwheel");
+    f.replace_settings(
+        "a",
+        settings(json!({"name":"Alpha","secret":secret,"x_short":short,"note":note})),
+    );
     let mut i = intent(json!({}));
     i.action = Action::Delete;
     e.change(i, &ChangeOptions::default(), origin())
@@ -1537,7 +1542,13 @@ async fn undo_recreates_with_stored_secret_but_hides_it_in_result() {
         e.resolve(Kind::Networks, "Alpha").await.unwrap().settings["secret"],
         secret
     );
-    assert!(!json!(result).to_string().contains(secret));
+    let restored = e.resolve(Kind::Networks, "Alpha").await.unwrap();
+    assert_eq!(restored.settings["x_short"], short);
+    assert_eq!(restored.settings["note"], note);
+    assert_eq!(
+        result.resource.unwrap()["settings"]["note"],
+        "[redacted] [redacted] pinwheel"
+    );
 }
 
 #[tokio::test]
@@ -2005,7 +2016,7 @@ async fn late_settle_cannot_replace_newer_write() {
         );
         other
             .change(
-                intent(json!({"vlan":40})),
+                intent(json!({"vlan":40,"name":"Renamed"})),
                 &ChangeOptions {
                     force: true,
                     ..Default::default()
@@ -2024,14 +2035,152 @@ async fn late_settle_cannot_replace_newer_write() {
             serde_json::to_value(e.store.change(2).unwrap().unwrap()).unwrap(),
             serde_json::to_value(newer).unwrap()
         );
-        assert_eq!(
-            e.store
-                .expected_at(&e.scope, None, Kind::Networks, "a")
+        let expected = e
+            .store
+            .expected_at(&e.scope, None, Kind::Networks, "a")
+            .unwrap()
+            .unwrap()
+            .settings
+            .unwrap();
+        assert_eq!(expected["vlan"], 40);
+        assert_eq!(expected["name"], "Renamed");
+    }
+}
+
+#[tokio::test]
+async fn older_create_cannot_claim_while_newer_is_live() {
+    let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    let older = e.store.insert_pending(&c).unwrap();
+    let writer = e.store.insert_live_pending(&c).unwrap();
+    f.create(Kind::Networks, &c.requested).await.unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
+    assert_eq!(
+        e.store.change(older).unwrap().unwrap().finish.outcome,
+        Outcome::Unknown
+    );
+    e.store
+        .finish(
+            2,
+            &crate::store::Finish {
+                outcome: Outcome::Unknown,
+                after: None,
+                side_effects: vec![],
+                side_effects_unknown: None,
+                error: None,
+            },
+        )
+        .unwrap();
+    drop(writer);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
+    assert!(e.store.change(2).unwrap().unwrap().new.vendor_id.is_some());
+    assert!(undo(&e, older, ChangeOptions::default()).await.is_err());
+}
+
+#[tokio::test]
+async fn newer_unbound_create_inserted_during_read_prevents_claim() {
+    let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    e.store.insert_pending(&c).unwrap();
+    f.create(Kind::Networks, &c.requested).await.unwrap();
+    let (entered, release) = f.pause_next_get();
+    let worker = e.clone();
+    let task = tokio::spawn(async move { worker.settle().await.unwrap() });
+    entered.notified().await;
+    let newer = e.store.insert_pending(&c).unwrap();
+    release.notify_one();
+    assert_eq!(task.await.unwrap().settled, Vec::<String>::new());
+    assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
+    assert!(
+        e.store
+            .change(newer)
+            .unwrap()
+            .unwrap()
+            .new
+            .vendor_id
+            .is_some()
+    );
+    assert!(undo(&e, 1, ChangeOptions::default()).await.is_err());
+}
+
+#[tokio::test]
+async fn echoed_secrets_in_create_and_history_and_resources() {
+    let (e, _f, _dir) = setup();
+    let long = ["invented", "secret"].join("-");
+    let short = ["p", "in"].concat();
+    let mut i = intent(json!({"name":"Beta","secret":long,"x_short":short,
+        "note":format!("{long} {short} pinwheel")}));
+    i.action = Action::Create;
+    i.target = None;
+    let result = e
+        .change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    let expected = json!("[redacted] [redacted] pinwheel");
+    assert_eq!(
+        result.resource.as_ref().unwrap()["settings"]["note"],
+        expected
+    );
+    assert_eq!(
+        result
+            .changes
+            .iter()
+            .find(|c| c.path == "note")
+            .unwrap()
+            .after
+            .as_ref(),
+        Some(&expected)
+    );
+    let stored = row(&e);
+    assert_eq!(
+        stored.new.requested["note"],
+        format!("{long} {short} pinwheel")
+    );
+    assert_eq!(stored.new.inputs["note"], expected);
+    for (tool, inputs, pointer) in [
+        (
+            "changes_show",
+            json!({"target":"chg_0001"}),
+            "/new/requested/note",
+        ),
+        ("changes_list", json!({}), "/items/0/new/requested/note"),
+        ("networks_show", json!({"target":"Beta"}), "/settings/note"),
+        ("networks_list", json!({}), "/items/1/settings/note"),
+    ] {
+        let output = e
+            .execute(
+                crate::catalog::find(tool).unwrap(),
+                Request {
+                    inputs: settings(inputs),
+                    options: ChangeOptions::default(),
+                    origin: origin(),
+                },
+            )
+            .await
+            .unwrap();
+        if tool == "networks_list" {
+            let beta = output["items"]
+                .as_array()
                 .unwrap()
-                .unwrap()
-                .settings
-                .unwrap()["vlan"],
-            40
-        );
+                .iter()
+                .find(|item| item["name"] == "Beta")
+                .unwrap();
+            assert_eq!(beta["settings"]["note"], expected);
+        } else {
+            assert_eq!(output.pointer(pointer), Some(&expected), "{tool}");
+        }
     }
 }

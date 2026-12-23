@@ -108,6 +108,140 @@ pub fn changes(c: &[FieldChange], schema: &KindSchema) -> Vec<FieldChange> {
         })
         .collect()
 }
+
+#[derive(Default)]
+pub(crate) struct Secrets {
+    pub(crate) long: Vec<String>,
+    pub(crate) short: Vec<String>,
+}
+
+impl Secrets {
+    pub(crate) fn collect(&mut self, value: &Value, schema: &KindSchema) {
+        self.collect_value(value, schema, false);
+    }
+
+    fn collect_value(&mut self, value: &Value, schema: &KindSchema, secret: bool) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    self.collect_value(value, schema, secret || matches(schema.secret, key));
+                }
+            }
+            Value::Array(items) => {
+                for value in items {
+                    self.collect_value(value, schema, secret);
+                }
+            }
+            Value::String(value) if secret && !value.is_empty() && value != REDACTED => {
+                let list = if value.chars().count() < 6 {
+                    &mut self.short
+                } else {
+                    &mut self.long
+                };
+                if !list.contains(value) {
+                    list.push(value.clone());
+                    list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn collect_resource(
+        &mut self,
+        resource: &crate::model::Resource,
+        schema: &KindSchema,
+    ) {
+        self.collect(&Value::Object(resource.settings.clone()), schema);
+        if let Some(official) = &resource.official {
+            self.collect(&Value::Object(official.clone()), schema);
+        }
+    }
+
+    pub(crate) fn collect_changes(&mut self, changes: &[FieldChange], schema: &KindSchema) {
+        for change in changes {
+            for value in [&change.before, &change.after].into_iter().flatten() {
+                self.collect_value(value, schema, matches(schema.secret, &change.path));
+            }
+        }
+    }
+
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        // Select matches longest first, using the original word boundaries.
+        // Existing redaction markers must survive repeated scrubbing.
+        let mut spans: Vec<_> = text
+            .match_indices(REDACTED)
+            .map(|(start, value)| (start, start + value.len()))
+            .collect();
+        for secret in self.long.iter().chain(&self.short) {
+            for (start, value) in text.match_indices(secret) {
+                let end = start + value.len();
+                if (secret.chars().count() >= 6 || whole_word(text, start, value.len()))
+                    && !spans.iter().any(|&(a, b)| a < end && start < b)
+                {
+                    spans.push((start, end));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut output = String::new();
+        let mut offset = 0;
+        for (start, end) in spans {
+            output.push_str(&text[offset..start]);
+            output.push_str(REDACTED);
+            offset = end;
+        }
+        output.push_str(&text[offset..]);
+        output
+    }
+
+    pub(crate) fn settings(&self, settings: &Settings, schema: &KindSchema) -> Settings {
+        self.value(Value::Object(without_volatile(settings, schema)), schema)
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    pub(crate) fn value(&self, value: Value, schema: &KindSchema) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(key, value)| {
+                        let value = if matches(schema.secret, &key) {
+                            Value::String(REDACTED.into())
+                        } else {
+                            self.value(value, schema)
+                        };
+                        (key, value)
+                    })
+                    .collect(),
+            ),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|v| self.value(v, schema)).collect())
+            }
+            Value::String(text) => Value::String(self.scrub(&text)),
+            value => value,
+        }
+    }
+
+    pub(crate) fn changes(&self, fields: &[FieldChange], schema: &KindSchema) -> Vec<FieldChange> {
+        changes(fields, schema)
+            .into_iter()
+            .map(|mut change| {
+                change.before = change.before.map(|v| self.value(v, schema));
+                change.after = change.after.map(|v| self.value(v, schema));
+                change
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn whole_word(text: &str, start: usize, len: usize) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    !text[..start].chars().next_back().is_some_and(word)
+        && !text[start + len..].chars().next().is_some_and(word)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -258,6 +258,18 @@ pub(crate) fn superseded(c: &Change, related: &[Change]) -> bool {
     })
 }
 
+pub(crate) fn newer_unbound_create(c: &Change, related: &[Change]) -> bool {
+    c.new.action == Action::Create
+        && c.new.vendor_id.is_none()
+        && related.iter().any(|later| {
+            later.id > c.id
+                && later.new.action == Action::Create
+                && later.new.vendor_id.is_none()
+                && later.new.name == c.new.name
+                && matches!(later.finish.outcome, Outcome::Pending | Outcome::Unknown)
+        })
+}
+
 fn related_changes(conn: &rusqlite::Connection, c: &NewChange) -> Result<Vec<Change>> {
     list(
         conn,
@@ -295,11 +307,15 @@ impl Store {
     /// # Errors
     /// Returns an error if the change is missing, invalid or storage fails.
     pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
-        self.finish_record(id, f, None).map(|_| ())
+        self.finish_record(id, f, None, None).map(|_| ())
     }
 
     pub(crate) fn finish_settled(&self, id: i64, f: &Finish, matching: &NewChange) -> Result<bool> {
-        self.finish_record(id, f, Some(matching))
+        self.finish_record(id, f, Some(matching), None)
+    }
+
+    pub(crate) fn finish_write(&self, id: i64, f: &Finish, inputs: Value) -> Result<()> {
+        self.finish_record(id, f, None, Some(inputs)).map(|_| ())
     }
 
     pub(crate) fn record_created_id(&self, id: i64, vendor_id: &str) -> Result<()> {
@@ -320,7 +336,13 @@ impl Store {
         tx.commit().map_err(storage)
     }
 
-    fn finish_record(&self, id: i64, f: &Finish, matching: Option<&NewChange>) -> Result<bool> {
+    fn finish_record(
+        &self,
+        id: i64,
+        f: &Finish,
+        matching: Option<&NewChange>,
+        inputs: Option<Value>,
+    ) -> Result<bool> {
         if f.outcome == Outcome::Pending {
             return Err(Error::Storage(
                 "cannot finish a change with a pending outcome".into(),
@@ -335,7 +357,19 @@ impl Store {
             return Err(Error::Storage("change already settled".into()));
         }
         let superseded = if let Some(matching) = matching {
-            superseded(&c, &related_changes(&tx, matching)?)
+            let related = related_changes(&tx, matching)?;
+            superseded(&c, &related)
+                || newer_unbound_create(&c, &related)
+                || (c.new.action == Action::Create
+                    && c.new.vendor_id.is_none()
+                    && f.after.as_ref().is_some_and(|resource| {
+                        related.iter().any(|later| {
+                            later.id > c.id
+                                && later.finish.outcome == Outcome::Succeeded
+                                && !later.state_only
+                                && later.new.vendor_id.as_deref() == Some(resource.id.as_str())
+                        })
+                    }))
         } else {
             false
         };
@@ -352,6 +386,9 @@ impl Store {
         let f = if superseded { &unknown } else { f };
         let delayed = matching.is_some() && !superseded;
         c.finish = f.clone();
+        if let Some(inputs) = inputs {
+            c.new.inputs = inputs;
+        }
         c.settled_late = Some(delayed);
         if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
             c.matched_by_name = c.new.vendor_id.is_none() && f.after.is_some();

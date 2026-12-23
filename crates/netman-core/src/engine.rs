@@ -405,38 +405,73 @@ impl Engine {
     }
 
     pub(crate) fn resource_output(&self, resource: &Resource, show: bool) -> Value {
+        let mut secrets = redact::Secrets::default();
+        secrets.collect_resource(resource, self.schema(resource.kind));
+        self.resource_output_with_secrets(resource, show, &secrets)
+    }
+
+    pub(crate) fn resource_output_with_secrets(
+        &self,
+        resource: &Resource,
+        show: bool,
+        secrets: &redact::Secrets,
+    ) -> Value {
         let schema = self.schema(resource.kind);
-        let mut result = json!({"id":resource.id,"name":resource.name,"settings": visible(&resource.settings, schema)});
+        let mut result = json!({"id":resource.id,"name":resource.name,"settings": secrets.settings(&resource.settings, schema)});
         if show && let Some(official) = &resource.official {
-            result["official"] = json!(visible(official, schema));
+            result["official"] = json!(secrets.settings(official, schema));
         }
         result
     }
 
     fn change_output(&self, mut change: Change, undoable: bool) -> Value {
         let schema = self.schema(change.new.kind);
-        if let Value::Object(inputs) = &change.new.inputs {
-            change.new.inputs = json!(visible(inputs, schema));
+        let mut secrets = redact::Secrets::default();
+        secrets.collect(&change.new.inputs, schema);
+        secrets.collect(&Value::Object(change.new.requested.clone()), schema);
+        for resource in [&change.new.before, &change.finish.after]
+            .into_iter()
+            .flatten()
+        {
+            secrets.collect_resource(resource, schema);
         }
-        change.new.requested = visible(&change.new.requested, schema);
+        for settings in [&change.expected_before, &change.expected_after]
+            .into_iter()
+            .flatten()
+        {
+            secrets.collect(&Value::Object(settings.clone()), schema);
+        }
+        secrets.collect_changes(&change.finish.side_effects, schema);
+        change.new.inputs = secrets.value(
+            redact::without_volatile_value(&change.new.inputs, schema),
+            schema,
+        );
+        change.new.requested = secrets.settings(&change.new.requested, schema);
         for resource in [&mut change.new.before, &mut change.finish.after]
             .into_iter()
             .flatten()
         {
-            resource.settings = visible(&resource.settings, schema);
-            resource.official = resource.official.as_ref().map(|s| visible(s, schema));
+            resource.settings = secrets.settings(&resource.settings, schema);
+            resource.official = resource
+                .official
+                .as_ref()
+                .map(|s| secrets.settings(s, schema));
         }
-        change.finish.side_effects = redact::changes(&change.finish.side_effects, schema);
-        change.expected_before = change.expected_before.as_ref().map(|s| visible(s, schema));
-        change.expected_after = change.expected_after.as_ref().map(|s| visible(s, schema));
+        change.finish.side_effects = secrets.changes(&change.finish.side_effects, schema);
+        change.expected_before = change
+            .expected_before
+            .as_ref()
+            .map(|s| secrets.settings(s, schema));
+        change.expected_after = change
+            .expected_after
+            .as_ref()
+            .map(|s| secrets.settings(s, schema));
+        change.finish.error = change.finish.error.map(|s| secrets.scrub(&s));
+        change.new.origin.reason = change.new.origin.reason.map(|s| secrets.scrub(&s));
         let mut output = json!(change);
         output["undoable"] = json!(undoable);
         output
     }
-}
-
-fn visible(settings: &Settings, schema: &KindSchema) -> Settings {
-    redact::settings(&redact::without_volatile(settings, schema), schema)
 }
 
 fn target(inputs: &Settings) -> Result<&str> {
@@ -719,15 +754,18 @@ mod tests {
         };
         let (engine, _dir) = engine(vec![]);
         let secret = "invented-test-secret";
-        let data = json!({"secret":secret,"nested":{"stat_rx":4,"secret":secret},"array":[{"stat_tx":5,"secret":secret,"keep":true}]});
+        let short = ["p", "in"].concat();
+        let data = json!({"secret":secret,"x_short":short,"note":format!("{secret} {short} pinwheel"),"nested":{"stat_rx":4,"secret":secret},"array":[{"stat_tx":5,"secret":secret,"keep":true}]});
         let settings = data.as_object().unwrap().clone();
         let mut r = resource("a", "Alpha");
         r.settings = settings.clone();
         r.official = Some(settings.clone());
+        let side_secret = ["side", "value"].join("-");
         let mut new = new_change(engine.scope.clone());
         new.inputs = data;
         new.requested = settings.clone();
         new.before = Some(r.clone());
+        new.origin.reason = Some(format!("{secret} {short} {side_secret}"));
         let change = Change {
             id: 1,
             created_at: "test".into(),
@@ -748,8 +786,18 @@ mod tests {
                         before: Some(json!([{"secret":secret,"stat_rx":1}])),
                         after: Some(json!([{"secret":secret,"stat_rx":2}])),
                     },
+                    FieldChange {
+                        path: "x_side".into(),
+                        before: Some(json!(side_secret)),
+                        after: None,
+                    },
+                    FieldChange {
+                        path: "note".into(),
+                        before: Some(json!(format!("{side_secret} {short} pinwheel"))),
+                        after: None,
+                    },
                 ],
-                error: None,
+                error: Some(format!("{secret} {short} {side_secret}")),
             },
             state_only: false,
             settled_late: Some(false),
@@ -770,26 +818,33 @@ mod tests {
         ] {
             let field = output.pointer(pointer).unwrap();
             assert_eq!(field["secret"], "[redacted]");
+            assert_eq!(field["note"], "[redacted] [redacted] pinwheel");
             assert_eq!(field["nested"]["secret"], "[redacted]");
             assert_eq!(field["array"][0]["secret"], "[redacted]");
             assert_eq!(field["array"][0]["keep"], true);
             assert!(field["nested"].get("stat_rx").is_none(), "{pointer}");
             assert!(field["array"][0].get("stat_tx").is_none(), "{pointer}");
         }
-        assert_eq!(
-            output["finish"]["side_effects"][0]["before"][0],
-            "[redacted]"
-        );
-        assert_eq!(
-            output["finish"]["side_effects"][0]["after"][0],
-            "[redacted]"
-        );
         for side in ["before", "after"] {
+            assert_eq!(output["finish"]["side_effects"][0][side][0], "[redacted]");
             let nested = &output["finish"]["side_effects"][1][side][0][0];
             assert_eq!(nested["secret"], "[redacted]");
             assert!(nested.get("stat_rx").is_none());
         }
+        assert_eq!(
+            output["finish"]["error"],
+            "[redacted] [redacted] [redacted]"
+        );
+        assert_eq!(
+            output["new"]["origin"]["reason"],
+            "[redacted] [redacted] [redacted]"
+        );
+        assert_eq!(
+            output["finish"]["side_effects"][3]["before"][0],
+            "[redacted] [redacted] pinwheel"
+        );
         assert!(!output.to_string().contains(secret));
+        assert!(!output.to_string().contains(&side_secret));
     }
 
     #[tokio::test]

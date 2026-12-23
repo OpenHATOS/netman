@@ -339,7 +339,14 @@ impl Engine {
         if restored == current {
             return Ok(result);
         }
-        result.changes = redact::changes(
+        let mut secrets = redact::Secrets::default();
+        for settings in [Some(old), Some(after), current.as_ref(), restored.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            secrets.collect(&Value::Object(settings.clone()), schema);
+        }
+        result.changes = secrets.changes(
             &diff(
                 current.as_ref().unwrap_or(&empty),
                 restored.as_ref().unwrap_or(&empty),

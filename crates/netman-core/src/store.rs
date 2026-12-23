@@ -16,11 +16,11 @@ use zeroize::Zeroizing;
 
 mod changes;
 mod expected;
-pub(crate) use changes::superseded;
 pub use changes::{
     Action, Change, ChangeFilter, Finish, Interface, NewChange, Origin, Outcome, Scope, format_id,
     parse_id,
 };
+pub(crate) use changes::{newer_unbound_create, superseded};
 pub use expected::Expected;
 
 pub struct DbKey(Zeroizing<[u8; 32]>);

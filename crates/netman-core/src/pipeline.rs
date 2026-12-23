@@ -30,6 +30,7 @@ pub struct ChangeResult {
     pub changes: Vec<FieldChange>,
     pub side_effects: Vec<FieldChange>,
     /// Differences in the official record, including requested changes under their official names.
+    /// Official changes are reported and are not reversed by undo.
     pub official_changes: Vec<FieldChange>,
     pub side_effects_unknown: bool,
     pub warnings: Vec<String>,
@@ -80,74 +81,6 @@ fn validate_patch(value: &Value, path: &str) -> Result<()> {
         _ => {}
     }
     Ok(())
-}
-fn collect_secrets(
-    value: &Value,
-    schema: &KindSchema,
-    secret: bool,
-    out: &mut Vec<String>,
-    short: bool,
-) {
-    match value {
-        Value::Object(map) => {
-            for (key, v) in map {
-                collect_secrets(v, schema, secret || matches(schema.secret, key), out, short);
-            }
-        }
-        Value::Array(items) => {
-            for v in items {
-                collect_secrets(v, schema, secret, out, short);
-            }
-        }
-        Value::String(s) if secret && !s.is_empty() && (s.chars().count() < 6) == short => {
-            out.push(s.clone());
-        }
-        _ => {}
-    }
-}
-fn scrub(mut text: String, secrets: &[String]) -> String {
-    for secret in secrets {
-        text = text.replace(secret, redact::REDACTED);
-    }
-    text
-}
-fn scrub_value(value: Value, schema: &KindSchema, secrets: &[String]) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| {
-                    let value = if matches(schema.secret, &k) {
-                        Value::String(redact::REDACTED.into())
-                    } else {
-                        scrub_value(v, schema, secrets)
-                    };
-                    (k, value)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| scrub_value(v, schema, secrets))
-                .collect(),
-        ),
-        Value::String(s) => Value::String(scrub(s, secrets)),
-        v => v,
-    }
-}
-fn visible_changes(
-    changes: &[FieldChange],
-    schema: &KindSchema,
-    secrets: &[String],
-) -> Vec<FieldChange> {
-    redact::changes(changes, schema)
-        .into_iter()
-        .map(|mut change| {
-            change.before = change.before.map(|v| scrub_value(v, schema, secrets));
-            change.after = change.after.map(|v| scrub_value(v, schema, secrets));
-            change
-        })
-        .collect()
 }
 fn matching(actual: &Settings, requested: &Settings) -> bool {
     requested
@@ -282,18 +215,15 @@ fn result_not_stored(id: i64) -> Error {
 fn vendor_message(message: String, secrets: &[String], short: &[String]) -> String {
     // A short string is only sensitive when it appears as a whole word.
     if short.iter().any(|secret| {
-        message.match_indices(secret).any(|(start, matched)| {
-            let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-            !message[..start].chars().next_back().is_some_and(word)
-                && !message[start + matched.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(word)
-        })
+        message
+            .match_indices(secret)
+            .any(|(start, matched)| redact::whole_word(&message, start, matched.len()))
     }) {
         "Vendor message redacted".into()
     } else {
-        scrub(message, secrets)
+        secrets.iter().fold(message, |text, secret| {
+            text.replace(secret, redact::REDACTED)
+        })
     }
 }
 pub(crate) fn sanitized_error(
@@ -323,6 +253,14 @@ pub struct SettleResult {
     pub settled: Vec<String>,
     pub warnings: Vec<String>,
     nonblocking: Vec<i64>,
+}
+
+impl SettleResult {
+    fn remains_unknown(&mut self, id: i64) {
+        self.nonblocking.push(id);
+        self.warnings
+            .push(format!("Earlier change {} remains unknown", format_id(id)));
+    }
 }
 
 impl Engine {
@@ -407,11 +345,7 @@ impl Engine {
                         },
                     )?;
                 }
-                result.nonblocking.push(c.id);
-                result.warnings.push(format!(
-                    "Earlier change {} remains unknown",
-                    format_id(c.id)
-                ));
+                result.remains_unknown(c.id);
                 continue;
             }
             let claimed = related
@@ -419,7 +353,12 @@ impl Engine {
                 .filter(|other| other.id != c.id && other.new.action == Action::Create)
                 .filter_map(|other| other.new.vendor_id.clone())
                 .collect::<Vec<_>>();
-            let Ok((outcome, after)) = self.observe(&c.new, old_enough, &claimed).await else {
+            let observation = if crate::store::newer_unbound_create(&c, &related) {
+                Ok((Outcome::Unknown, None))
+            } else {
+                self.observe(&c.new, old_enough, &claimed).await
+            };
+            let Ok((outcome, after)) = observation else {
                 result.warnings.push(format!(
                     "Could not read unsettled change {}",
                     format_id(c.id)
@@ -428,11 +367,7 @@ impl Engine {
             };
             if outcome == Outcome::Unknown {
                 if old_enough {
-                    result.nonblocking.push(c.id);
-                    result.warnings.push(format!(
-                        "Earlier change {} remains unknown",
-                        format_id(c.id)
-                    ));
+                    result.remains_unknown(c.id);
                 }
                 if c.finish.outcome == Outcome::Pending {
                     self.store.finish(
@@ -458,18 +393,16 @@ impl Engine {
                     error: if outcome == Outcome::Succeeded {
                         None
                     } else {
-                        c.finish.error
+                        c.finish.error.clone()
                     },
                 },
                 &matching,
             )? {
                 result.settled.push(format_id(c.id));
-            } else {
-                result.nonblocking.push(c.id);
-                result.warnings.push(format!(
-                    "Earlier change {} remains unknown",
-                    format_id(c.id)
-                ));
+            } else if old_enough
+                || !crate::store::newer_unbound_create(&c, &self.store.related_changes(&matching)?)
+            {
+                result.remains_unknown(c.id);
             }
         }
         Ok(result)
@@ -650,48 +583,16 @@ impl Engine {
         if let Some(c) = undo.as_ref().filter(|c| c.state_only) {
             return self.undo_expected(c, o, origin, warnings);
         }
-        let mut secrets = vec![];
-        let mut short = vec![];
-        collect_secrets(
-            &Value::Object(i.patch.clone()),
-            schema,
-            false,
-            &mut short,
-            true,
-        );
-        collect_secrets(
-            &Value::Object(i.patch.clone()),
-            schema,
-            false,
-            &mut secrets,
-            false,
-        );
+        let mut secrets = redact::Secrets::default();
+        secrets.collect(&Value::Object(i.patch.clone()), schema);
+        secrets.collect(&i.inputs, schema);
         if let Some(c) = &undo {
             for resource in [&c.new.before, &c.finish.after].into_iter().flatten() {
-                collect_secrets(
-                    &Value::Object(resource.settings.clone()),
-                    schema,
-                    false,
-                    &mut secrets,
-                    false,
-                );
-                collect_secrets(
-                    &Value::Object(resource.settings.clone()),
-                    schema,
-                    false,
-                    &mut short,
-                    true,
-                );
+                secrets.collect_resource(resource, schema);
             }
         }
         if let Some(target) = &i.target {
-            collect_secrets(
-                &Value::Object(target.settings.clone()),
-                schema,
-                false,
-                &mut secrets,
-                false,
-            );
+            secrets.collect_resource(target, schema);
         }
         let before = if let Some(target) = &i.target {
             let found = self
@@ -701,8 +602,8 @@ impl Engine {
                 .map_err(|e| {
                     sanitized_error(
                         e,
-                        &secrets,
-                        &short,
+                        &secrets.long,
+                        &secrets.short,
                         self.adapter.expects_official_detail(target),
                     )
                 })?
@@ -731,72 +632,31 @@ impl Engine {
             }
             validate_patch(&Value::Object(i.patch.clone()), "settings")?;
             clean_settings(&mut i.patch, schema)?;
-            collect_secrets(
-                &Value::Object(i.patch.clone()),
-                schema,
-                false,
-                &mut secrets,
-                false,
-            );
-            collect_secrets(
-                &Value::Object(i.patch.clone()),
-                schema,
-                false,
-                &mut short,
-                true,
-            );
+            secrets.collect(&Value::Object(i.patch.clone()), schema);
         }
         let detail_missing = before.as_ref().is_some_and(|resource| {
             resource.official.is_none() && self.adapter.expects_official_detail(resource)
         });
         let empty = Settings::new();
         let live = before.as_ref().map_or(&empty, |r| &r.settings);
-        collect_secrets(
-            &Value::Object(live.clone()),
-            schema,
-            false,
-            &mut secrets,
-            false,
-        );
-        collect_secrets(
-            &Value::Object(live.clone()),
-            schema,
-            false,
-            &mut short,
-            true,
-        );
-        if let Some(official) = before.as_ref().and_then(|r| r.official.as_ref()) {
-            collect_secrets(
-                &Value::Object(official.clone()),
-                schema,
-                false,
-                &mut short,
-                true,
-            );
-            collect_secrets(
-                &Value::Object(official.clone()),
-                schema,
-                false,
-                &mut secrets,
-                false,
-            );
+        if let Some(resource) = &before {
+            secrets.collect_resource(resource, schema);
         }
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        secrets.dedup();
         let mut planned = live.clone();
         if i.action == Action::Delete {
             planned.clear();
         } else {
             planned.extend(i.patch.clone());
         }
-        let changes = visible_changes(&diff(live, &planned, schema), schema, &secrets);
+        let planned_changes = diff(live, &planned, schema);
+        let changes = secrets.changes(&planned_changes, schema);
         let mut result = ChangeResult {
             change_id: None,
             status: Status::NoChange,
             resource_id: before.as_ref().map(|r| r.id.clone()),
             resource: before
                 .as_ref()
-                .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets)),
+                .map(|r| self.resource_output_with_secrets(r, true, &secrets)),
             changes,
             side_effects: vec![],
             official_changes: vec![],
@@ -819,11 +679,7 @@ impl Engine {
             kind: i.kind,
             vendor_id: before.as_ref().map(|r| r.id.clone()),
             name,
-            inputs: scrub_value(
-                redact::without_volatile_value(&i.inputs, schema),
-                schema,
-                &secrets,
-            ),
+            inputs: secrets.value(redact::without_volatile_value(&i.inputs, schema), schema),
             requested: i.patch,
             before,
             existing_ids: vec![],
@@ -846,7 +702,7 @@ impl Engine {
                 patch: &send_patch,
             })
             .await
-            .map_err(|e| sanitized_error(e, &secrets, &short, detail_missing))?;
+            .map_err(|e| sanitized_error(e, &secrets.long, &secrets.short, detail_missing))?;
         if c.action == Action::Update
             && send_patch.is_empty()
             && !matches!(guard, GuardFinding::Protected(_))
@@ -879,13 +735,13 @@ impl Engine {
             GuardFinding::Safe => {}
             GuardFinding::Protected(reason) => {
                 return Err(Error::Protected {
-                    reason: vendor_message(reason, &secrets, &short),
+                    reason: vendor_message(reason, &secrets.long, &secrets.short),
                 });
             }
             GuardFinding::Risky(reasons) => {
                 let reasons: Vec<_> = reasons
                     .into_iter()
-                    .map(|r| vendor_message(r, &secrets, &short))
+                    .map(|r| vendor_message(r, &secrets.long, &secrets.short))
                     .collect();
                 if !o.force && !o.dry_run {
                     return Err(Error::Refused { reasons });
@@ -895,7 +751,7 @@ impl Engine {
             GuardFinding::PathUnknown(reason) => {
                 result
                     .warnings
-                    .push(vendor_message(reason, &secrets, &short));
+                    .push(vendor_message(reason, &secrets.long, &secrets.short));
             }
         }
         if o.dry_run {
@@ -907,7 +763,7 @@ impl Engine {
                 .adapter
                 .list(c.kind)
                 .await
-                .map_err(|e| sanitized_error(e, &secrets, &short, detail_missing))?
+                .map_err(|e| sanitized_error(e, &secrets.long, &secrets.short, detail_missing))?
                 .into_iter()
                 .map(|r| r.id)
                 .collect();
@@ -985,7 +841,7 @@ impl Engine {
                 }
             }
             Err(mut error) => {
-                sanitize_vendor_message(&mut error, &secrets, &short, detail_missing);
+                sanitize_vendor_message(&mut error, &secrets.long, &secrets.short, detail_missing);
                 if error.delivery != Delivery::Unknown {
                     self.store
                         .finish(
@@ -1038,25 +894,16 @@ impl Engine {
                 }
                 _ => {}
             }
-            if let Some(official) = &resource.official {
-                collect_secrets(
-                    &Value::Object(official.clone()),
-                    schema,
-                    false,
-                    &mut secrets,
-                    false,
-                );
-                // Longest first, so no secret is left partly visible.
-                secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-                secrets.dedup();
-            }
+            secrets.collect_resource(resource, schema);
             if let (Some(before), Some(after)) = (
                 c.before.as_ref().and_then(|r| r.official.as_ref()),
                 resource.official.as_ref(),
             ) {
-                result.official_changes =
-                    visible_changes(&diff(before, after, schema), schema, &secrets);
+                result.official_changes = secrets.changes(&diff(before, after, schema), schema);
             }
+        }
+        if let Some(resource) = &after {
+            secrets.collect_resource(resource, schema);
         }
         let side_effects = if outcome == Outcome::Succeeded {
             effects(&c, after.as_ref(), schema)
@@ -1077,17 +924,23 @@ impl Engine {
             }
         }
         self.store
-            .finish(
+            .finish_write(
                 id,
                 &Finish {
                     side_effects_unknown: Some(side_effects_unknown),
                     outcome,
                     after: after.clone(),
                     side_effects: side_effects.clone(),
-                    error,
+                    error: error.map(|s| secrets.scrub(&s)),
                 },
+                secrets.value(redact::without_volatile_value(&i.inputs, schema), schema),
             )
             .map_err(|_| result_not_stored(id))?;
+        result.warnings = result
+            .warnings
+            .into_iter()
+            .map(|s| secrets.scrub(&s))
+            .collect();
         if outcome != Outcome::Succeeded {
             return Err(unknown(id, result.warnings));
         }
@@ -1099,9 +952,10 @@ impl Engine {
             .or_else(|| after.as_ref().map(|r| r.id.clone()));
         result.resource = after
             .as_ref()
-            .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets));
+            .map(|r| self.resource_output_with_secrets(r, true, &secrets));
         result.side_effects_unknown = side_effects_unknown;
-        result.side_effects = visible_changes(&side_effects, schema, &secrets);
+        result.changes = secrets.changes(&planned_changes, schema);
+        result.side_effects = secrets.changes(&side_effects, schema);
         result.undoable = true;
         Ok(result)
     }
