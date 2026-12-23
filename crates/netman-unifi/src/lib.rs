@@ -108,18 +108,27 @@ impl Adapter for UnifiAdapter {
         let Some(mut r) = self.get_for_write(kind, id).await? else {
             return Ok(None);
         };
-        if let Some(path) = kinds::official_detail(&r) {
-            let detail = match self.client.official_detail(&path).await {
-                Ok(detail) => detail
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| netman_error(Delivery::Unknown, "invalid official resource"))?,
-                Err(error) if client::http_status(&error) == Some(404) => return Ok(Some(r)),
-                Err(error) => return Err(error),
-            };
+        if let Some(detail) = self.get_official_detail(&r).await? {
             r.official = Some(detail);
         }
         Ok(Some(r))
+    }
+    async fn get_official_detail(
+        &self,
+        resource: &Resource,
+    ) -> std::result::Result<Option<Settings>, VendorError> {
+        let Some(path) = kinds::official_detail(resource) else {
+            return Ok(None);
+        };
+        match self.client.official_detail(&path).await {
+            Ok(detail) => detail
+                .as_object()
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| netman_error(Delivery::Unknown, "invalid official resource")),
+            Err(error) if client::http_status(&error) == Some(404) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     fn expects_official_detail(&self, resource: &Resource) -> bool {
         kinds::official_detail(resource).is_some()

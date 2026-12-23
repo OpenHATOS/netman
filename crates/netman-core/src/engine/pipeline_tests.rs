@@ -1980,3 +1980,58 @@ async fn fresh_engine_history_leaves_live_create_pending() {
     assert_eq!(record.new.vendor_id, result.resource_id);
     assert_eq!(record.finish.after.unwrap().name, "Beta");
 }
+
+#[tokio::test]
+async fn late_settle_cannot_replace_newer_write() {
+    for create in [false, true] {
+        let (e, f, _dir) = setup();
+        let mut old = seed(&e);
+        if create {
+            old.action = Action::Create;
+            old.vendor_id = None;
+            old.before = None;
+            old.requested.insert("name".into(), json!("Alpha"));
+        }
+        e.store.insert_pending(&old).unwrap();
+        f.replace_settings("a", settings(json!({"name":"Alpha","vlan":30})));
+        let (entered, release) = f.pause_next_get();
+        let worker = e.clone();
+        let task = tokio::spawn(async move { worker.settle().await.unwrap() });
+        entered.notified().await;
+        let other = Engine::new(
+            e.scope.clone(),
+            Arc::new(FakeAdapter::new(vec![resource()])),
+            e.store.clone(),
+        );
+        other
+            .change(
+                intent(json!({"vlan":40})),
+                &ChangeOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                origin(),
+            )
+            .await
+            .unwrap();
+        let newer = e.store.change(2).unwrap().unwrap();
+        release.notify_one();
+        let result = task.await.unwrap();
+        assert_eq!(result.settled, Vec::<String>::new());
+        assert_eq!(result.warnings, ["Earlier change chg_0001 remains unknown"]);
+        assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
+        assert_eq!(
+            serde_json::to_value(e.store.change(2).unwrap().unwrap()).unwrap(),
+            serde_json::to_value(newer).unwrap()
+        );
+        assert_eq!(
+            e.store
+                .expected_at(&e.scope, None, Kind::Networks, "a")
+                .unwrap()
+                .unwrap()
+                .settings
+                .unwrap()["vlan"],
+            40
+        );
+    }
+}

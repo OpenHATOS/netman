@@ -216,6 +216,15 @@ fn change_text(value: &Value) -> io::Result<String> {
             diagnostic(writeln!(stderr, "side effect: {}", field_change(effect)))?;
         }
     }
+    if let Some(effects) = value["official_changes"].as_array() {
+        for effect in effects {
+            diagnostic(writeln!(
+                stderr,
+                "official record difference: {}",
+                field_change(effect)
+            ))?;
+        }
+    }
     Ok(lines.join("\n"))
 }
 

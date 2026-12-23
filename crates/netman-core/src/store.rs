@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 mod changes;
 mod expected;
+pub(crate) use changes::superseded;
 pub use changes::{
     Action, Change, ChangeFilter, Finish, Interface, NewChange, Origin, Outcome, Scope, format_id,
     parse_id,

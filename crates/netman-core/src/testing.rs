@@ -298,6 +298,8 @@ impl Adapter for FakeAdapter {
         })
     }
     async fn list(&self, kind: Kind) -> Result<Vec<Resource>, VendorError> {
+        let pause = self.get_pause.lock().unwrap().take();
+        Self::wait_pause(pause).await;
         Ok(self
             .call("list")?
             .resources

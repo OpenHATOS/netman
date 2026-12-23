@@ -29,6 +29,8 @@ pub struct ChangeResult {
     pub resource_id: Option<String>,
     pub changes: Vec<FieldChange>,
     pub side_effects: Vec<FieldChange>,
+    /// Differences in the official record, including requested changes under their official names.
+    pub official_changes: Vec<FieldChange>,
     pub side_effects_unknown: bool,
     pub warnings: Vec<String>,
     pub undoable: bool,
@@ -392,15 +394,7 @@ impl Engine {
             let mut matching = c.new.clone();
             matching.address.clone_from(&self.address);
             let related = self.store.related_changes(&matching)?;
-            if related.iter().any(|later| {
-                later.id > c.id
-                    && later.finish.outcome == Outcome::Succeeded
-                    && !later.state_only
-                    && (c.new.vendor_id.is_some() && later.new.vendor_id == c.new.vendor_id
-                        || c.new.action == Action::Create
-                            && c.new.vendor_id.is_none()
-                            && later.new.name == c.new.name)
-            }) {
+            if crate::store::superseded(&c, &related) {
                 if c.finish.outcome == Outcome::Pending {
                     self.store.finish(
                         c.id,
@@ -454,7 +448,7 @@ impl Engine {
                 }
                 continue;
             }
-            self.store.finish_settled(
+            if self.store.finish_settled(
                 c.id,
                 &Finish {
                     side_effects_unknown: Some(outcome == Outcome::Succeeded),
@@ -467,8 +461,16 @@ impl Engine {
                         c.finish.error
                     },
                 },
-            )?;
-            result.settled.push(format_id(c.id));
+                &matching,
+            )? {
+                result.settled.push(format_id(c.id));
+            } else {
+                result.nonblocking.push(c.id);
+                result.warnings.push(format!(
+                    "Earlier change {} remains unknown",
+                    format_id(c.id)
+                ));
+            }
         }
         Ok(result)
     }
@@ -797,6 +799,7 @@ impl Engine {
                 .map(|r| scrub_value(self.resource_output(r, true), schema, &secrets)),
             changes,
             side_effects: vec![],
+            official_changes: vec![],
             side_effects_unknown: false,
             warnings,
             undoable: false,
@@ -941,7 +944,7 @@ impl Engine {
                 .map(|()| None),
         };
         let mut side_effects_unknown = false;
-        let (outcome, after, error) = match sent {
+        let (outcome, mut after, error) = match sent {
             Ok(vendor_id) => {
                 if let Some(vendor_id) = vendor_id {
                     self.store
@@ -1017,6 +1020,41 @@ impl Engine {
                 )
             }
         };
+        if outcome == Outcome::Succeeded
+            && c.action != Action::Delete
+            && let Some(resource) = &mut after
+        {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                self.adapter.get_official_detail(resource),
+            )
+            .await
+            {
+                Ok(Ok(Some(detail))) => {
+                    resource.official = Some(redact::without_volatile(&detail, schema));
+                }
+                _ if self.adapter.expects_official_detail(resource) => {
+                    result.warnings.push("The controller's official record could not be read after the change; differences only shown there are unknown".into());
+                }
+                _ => {}
+            }
+            if let Some(official) = &resource.official {
+                collect_secrets(
+                    &Value::Object(official.clone()),
+                    schema,
+                    false,
+                    &mut secrets,
+                    false,
+                );
+            }
+            if let (Some(before), Some(after)) = (
+                c.before.as_ref().and_then(|r| r.official.as_ref()),
+                resource.official.as_ref(),
+            ) {
+                result.official_changes =
+                    visible_changes(&diff(before, after, schema), schema, &secrets);
+            }
+        }
         let side_effects = if outcome == Outcome::Succeeded {
             effects(&c, after.as_ref(), schema)
         } else {

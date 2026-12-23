@@ -246,6 +246,28 @@ pub(super) const UNDONE_IDS_SQL: &str =
         OR (SELECT json_extract(original.record, '$.new.address') FROM changes original
             WHERE original.id=json_extract(changes.record, '$.new.undoes')) IS NULL)";
 
+pub(crate) fn superseded(c: &Change, related: &[Change]) -> bool {
+    related.iter().any(|later| {
+        later.id > c.id
+            && later.finish.outcome == Outcome::Succeeded
+            && !later.state_only
+            && (c.new.vendor_id.is_some() && later.new.vendor_id == c.new.vendor_id
+                || c.new.action == Action::Create
+                    && c.new.vendor_id.is_none()
+                    && later.new.name == c.new.name)
+    })
+}
+
+fn related_changes(conn: &rusqlite::Connection, c: &NewChange) -> Result<Vec<Change>> {
+    list(
+        conn,
+        "SELECT id,record FROM changes WHERE controller=?1 AND kind=?2
+         AND json_extract(record, '$.new.scope.site')=?3
+         AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)",
+        params![c.scope.controller, c.kind.as_str(), c.scope.site, c.address],
+    )
+}
+
 impl Store {
     /// Persist a pending change.
     /// # Errors
@@ -273,11 +295,11 @@ impl Store {
     /// # Errors
     /// Returns an error if the change is missing, invalid or storage fails.
     pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
-        self.finish_record(id, f, false)
+        self.finish_record(id, f, None).map(|_| ())
     }
 
-    pub(crate) fn finish_settled(&self, id: i64, f: &Finish) -> Result<()> {
-        self.finish_record(id, f, true)
+    pub(crate) fn finish_settled(&self, id: i64, f: &Finish, matching: &NewChange) -> Result<bool> {
+        self.finish_record(id, f, Some(matching))
     }
 
     pub(crate) fn record_created_id(&self, id: i64, vendor_id: &str) -> Result<()> {
@@ -298,7 +320,7 @@ impl Store {
         tx.commit().map_err(storage)
     }
 
-    fn finish_record(&self, id: i64, f: &Finish, delayed: bool) -> Result<()> {
+    fn finish_record(&self, id: i64, f: &Finish, matching: Option<&NewChange>) -> Result<bool> {
         if f.outcome == Outcome::Pending {
             return Err(Error::Storage(
                 "cannot finish a change with a pending outcome".into(),
@@ -312,6 +334,23 @@ impl Store {
         if matches!(c.finish.outcome, Outcome::Succeeded | Outcome::Failed) {
             return Err(Error::Storage("change already settled".into()));
         }
+        let superseded = if let Some(matching) = matching {
+            superseded(&c, &related_changes(&tx, matching)?)
+        } else {
+            false
+        };
+        if superseded && c.finish.outcome == Outcome::Unknown {
+            return Ok(false);
+        }
+        let unknown = Finish {
+            side_effects_unknown: None,
+            outcome: Outcome::Unknown,
+            after: None,
+            side_effects: vec![],
+            error: None,
+        };
+        let f = if superseded { &unknown } else { f };
+        let delayed = matching.is_some() && !superseded;
         c.finish = f.clone();
         c.settled_late = Some(delayed);
         if c.new.action == Action::Create && f.outcome == Outcome::Succeeded {
@@ -330,7 +369,8 @@ impl Store {
             params![f.outcome.as_str(), encode(&c)?, id],
         )
         .map_err(storage)?;
-        tx.commit().map_err(storage)
+        tx.commit().map_err(storage)?;
+        Ok(!superseded)
     }
     /// Record a change to expected state alone.
     /// # Errors
@@ -422,13 +462,7 @@ impl Store {
         )
     }
     pub(crate) fn related_changes(&self, c: &NewChange) -> Result<Vec<Change>> {
-        list(
-            &*self.lock()?,
-            "SELECT id,record FROM changes WHERE controller=?1 AND kind=?2
-             AND json_extract(record, '$.new.scope.site')=?3
-             AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)",
-            params![c.scope.controller, c.kind.as_str(), c.scope.site, c.address],
-        )
+        related_changes(&*self.lock()?, c)
     }
 
     /// List pending or unknown changes for a controller.

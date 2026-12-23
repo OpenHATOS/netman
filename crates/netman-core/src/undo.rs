@@ -34,6 +34,7 @@ pub(crate) fn no_change(warnings: Vec<String>, resource_id: Option<String>) -> C
         resource_id,
         changes: vec![],
         side_effects: vec![],
+        official_changes: vec![],
         side_effects_unknown: false,
         warnings,
         undoable: false,

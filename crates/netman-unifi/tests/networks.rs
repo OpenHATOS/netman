@@ -863,6 +863,18 @@ async fn undo_delete_recreates_exact_stored_settings() {
         .await
         .unwrap();
     assert_eq!(undone["status"], "changed");
+    let history = engine
+        .execute(
+            find("changes_list").unwrap(),
+            request(json!({}), false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history["items"][0]["finish"]["after"]["official"]["id"],
+        "external-42"
+    );
+    assert_eq!(undone["official_changes"], json!([]));
     assert_eq!(
         s.received_requests()
             .await
@@ -1051,4 +1063,116 @@ async fn reversal_can_clear_dhcp_endpoint_but_user_input_cannot() {
             )
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn post_write_official_detail_is_kept() {
+    for status in [200, 404, 403] {
+        let fail = status != 200;
+        let s = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&s, &dir);
+        let state = Arc::new(AtomicU8::new(0));
+        let read_state = state.clone();
+        Mock::given(method("GET")).and(path(LEGACY)).respond_with(move |_: &wiremock::Request| {
+            let vlan = if read_state.load(Ordering::SeqCst)==0 {20} else {30};
+            ResponseTemplate::new(200).set_body_json(json!({"meta":{"rc":"ok"},"data":[{"_id":"internal-42","external_id":"external-42","name":"lab","purpose":"corporate","vlan":vlan,"vlan_enabled":true}]}))
+        }).mount(&s).await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"id":"site-42","internalReference":"default"}],"totalCount":1}),
+            ))
+            .mount(&s)
+            .await;
+        let detail_state = state.clone();
+        Mock::given(method("GET")).and(path("/proxy/network/integration/v1/sites/site-42/networks/external-42")).respond_with(move |_: &wiremock::Request| {
+            let after = detail_state.load(Ordering::SeqCst)!=0;
+            let invented = format!("invented-{}", u8::from(after));
+            if after && fail { return ResponseTemplate::new(status); }
+            ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented}))
+        }).mount(&s).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{LEGACY}/internal-42")))
+            .respond_with(move |_: &wiremock::Request| {
+                state.fetch_xor(1, Ordering::SeqCst);
+                ok()
+            })
+            .expect(if fail { 1 } else { 2 })
+            .mount(&s)
+            .await;
+        let result = engine
+            .execute(
+                find("networks_update").unwrap(),
+                request(json!({"target":"external-42","vlan":30}), true, false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "changed");
+        assert_eq!(result["side_effects"], json!([]));
+        assert_eq!(result["warnings"].as_array().unwrap().iter().any(|w| w == "The controller's official record could not be read after the change; differences only shown there are unknown"), fail);
+        let history = engine
+            .execute(
+                find("changes_list").unwrap(),
+                request(json!({}), false, false),
+            )
+            .await
+            .unwrap();
+        let after = &history["items"][0]["finish"]["after"];
+        assert_eq!(after["settings"]["vlan"], 30);
+        assert_eq!(history["items"][0]["expected_after"]["vlan"], 30);
+        assert!(
+            history["items"][0]["expected_after"]
+                .get("officialOnly")
+                .is_none()
+        );
+        if fail {
+            assert_eq!(result["official_changes"], json!([]));
+            assert!(after["official"].is_null());
+        } else {
+            assert_eq!(after["official"]["officialOnly"], true);
+            assert_eq!(
+                history["items"][0]["new"]["before"]["official"]["officialOnly"],
+                false
+            );
+            assert_eq!(after["official"]["privateKey"], "[redacted]");
+            assert!(
+                result["official_changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["path"] == "privateKey"
+                        && d["before"] == "[redacted]"
+                        && d["after"] == "[redacted]")
+            );
+            assert!(
+                result["official_changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["path"] == "officialOnly" && d["after"] == true)
+            );
+            assert_official_undo(&engine, &s, &result).await;
+        }
+    }
+}
+
+async fn assert_official_undo(engine: &Engine, s: &MockServer, result: &Value) {
+    let undone = engine
+        .execute(
+            find("undo").unwrap(),
+            request(json!({"target":result["change_id"]}), true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undone["status"], "changed");
+    let requests = s.received_requests().await.unwrap();
+    let undo_write = requests
+        .iter()
+        .rfind(|r| r.method.as_str() == "PUT")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&undo_write.body).unwrap();
+    assert_eq!(body["vlan"], 20);
+    assert!(body.get("officialOnly").is_none());
+    assert!(body.get("privateKey").is_none());
 }

@@ -509,7 +509,7 @@ impl State {
         let (name, config) = session.vault.config().controller(controller)?;
         let address = netman_core::config::controller_address(&config.url);
         if let Some((url, site)) = expected
-            && (address != url || config.site != site)
+            && (config.url.as_str() != url || config.site != site)
         {
             return Err(Error::Conflict {
                 fields: vec![format!(
@@ -522,7 +522,7 @@ impl State {
             return Ok(Execution {
                 engine: engine.clone(),
                 controller: name.into(),
-                url: address,
+                url: config.url.to_string(),
                 site: config.site.clone(),
                 secrets: self.secrets(),
                 gate,
@@ -567,7 +567,7 @@ impl State {
         Ok(Execution {
             engine,
             controller: name.into(),
-            url: address,
+            url: config.url.to_string(),
             site: config.site.clone(),
             secrets: self.secrets(),
             gate,
