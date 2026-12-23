@@ -2078,8 +2078,8 @@ async fn older_create_cannot_claim_while_newer_is_live() {
         )
         .unwrap();
     drop(writer);
-    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
-    assert!(e.store.change(2).unwrap().unwrap().new.vendor_id.is_some());
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
+    assert!(e.store.change(2).unwrap().unwrap().new.vendor_id.is_none());
     assert!(undo(&e, older, ChangeOptions::default()).await.is_err());
 }
 
@@ -2103,7 +2103,7 @@ async fn newer_unbound_create_inserted_during_read_prevents_claim() {
     release.notify_one();
     assert_eq!(task.await.unwrap().settled, Vec::<String>::new());
     assert_eq!(row(&e).finish.outcome, Outcome::Unknown);
-    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
+    assert_eq!(e.settle().await.unwrap().settled, Vec::<String>::new());
     assert!(
         e.store
             .change(newer)
@@ -2111,7 +2111,7 @@ async fn newer_unbound_create_inserted_during_read_prevents_claim() {
             .unwrap()
             .new
             .vendor_id
-            .is_some()
+            .is_none()
     );
     assert!(undo(&e, 1, ChangeOptions::default()).await.is_err());
 }
@@ -2121,7 +2121,7 @@ async fn echoed_secrets_in_create_and_history_and_resources() {
     let (e, _f, _dir) = setup();
     let long = ["invented", "secret"].join("-");
     let short = ["p", "in"].concat();
-    let mut i = intent(json!({"name":"Beta","secret":long,"x_short":short,
+    let mut i = intent(json!({"name":long,"secret":long,"x_short":short,
         "note":format!("{long} {short} pinwheel")}));
     i.action = Action::Create;
     i.target = None;
@@ -2129,6 +2129,7 @@ async fn echoed_secrets_in_create_and_history_and_resources() {
         .change(i, &ChangeOptions::default(), origin())
         .await
         .unwrap();
+    assert_eq!(result.resource.as_ref().unwrap()["name"], "[redacted]");
     let expected = json!("[redacted] [redacted] pinwheel");
     assert_eq!(
         result.resource.as_ref().unwrap()["settings"]["note"],
@@ -2150,6 +2151,30 @@ async fn echoed_secrets_in_create_and_history_and_resources() {
         format!("{long} {short} pinwheel")
     );
     assert_eq!(stored.new.inputs["note"], expected);
+    assert_eq!(stored.new.name, long);
+    assert_eq!(stored.finish.after.unwrap().name, long);
+    let target = e
+        .adapter
+        .list(Kind::Networks)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == long)
+        .unwrap();
+    let mut dry = intent(json!({"vlan":30}));
+    dry.target = Some(target);
+    let preview = e
+        .change(
+            dry,
+            &ChangeOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            origin(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.resource.unwrap()["name"], "[redacted]");
     for (tool, inputs, pointer) in [
         (
             "changes_show",
@@ -2157,7 +2182,7 @@ async fn echoed_secrets_in_create_and_history_and_resources() {
             "/new/requested/note",
         ),
         ("changes_list", json!({}), "/items/0/new/requested/note"),
-        ("networks_show", json!({"target":"Beta"}), "/settings/note"),
+        ("networks_show", json!({"target":long}), "/settings/note"),
         ("networks_list", json!({}), "/items/1/settings/note"),
     ] {
         let output = e
@@ -2176,11 +2201,161 @@ async fn echoed_secrets_in_create_and_history_and_resources() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|item| item["name"] == "Beta")
+                .find(|item| item["name"] == "[redacted]")
                 .unwrap();
             assert_eq!(beta["settings"]["note"], expected);
         } else {
             assert_eq!(output.pointer(pointer), Some(&expected), "{tool}");
+            let record = match tool {
+                "changes_show" => &output,
+                "changes_list" => &output["items"][0],
+                _ => {
+                    assert_eq!(output["name"], "[redacted]");
+                    continue;
+                }
+            };
+            assert_eq!(record["new"]["name"], "[redacted]");
+            assert_eq!(record["finish"]["after"]["name"], "[redacted]");
         }
     }
+}
+
+#[tokio::test]
+async fn acknowledged_pending_create_prevents_old_reader_claim() {
+    let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    let old = e.store.insert_pending(&c).unwrap();
+    let vendor_id = f.create(Kind::Networks, &c.requested).await.unwrap();
+    let (entered, release) = f.pause_next_get();
+    let worker = e.clone();
+    let task = tokio::spawn(async move { worker.settle().await.unwrap() });
+    entered.notified().await;
+    let writer = e.store.insert_live_pending(&c).unwrap();
+    e.store.record_created_id(writer.id, &vendor_id).unwrap();
+    release.notify_one();
+    assert_eq!(task.await.unwrap().settled, Vec::<String>::new());
+    let old = e.store.change(old).unwrap().unwrap();
+    assert_eq!(old.finish.outcome, Outcome::Unknown);
+    assert!(old.new.vendor_id.is_none());
+    let newer = e.store.change(writer.id).unwrap().unwrap();
+    assert_eq!(newer.finish.outcome, Outcome::Pending);
+    assert_eq!(newer.new.vendor_id, Some(vendor_id));
+}
+
+#[tokio::test]
+async fn unknown_delivery_cannot_claim_network_with_other_unbound_create() {
+    let (e, f, _dir) = setup();
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    let old = e.store.insert_pending(&c).unwrap();
+    f.apply_then_fail(failure(Delivery::Unknown));
+    let mut i = intent(json!({"name":"Beta"}));
+    i.action = Action::Create;
+    i.target = None;
+    assert!(matches!(
+        e.change(
+            i,
+            &ChangeOptions {
+                force: true,
+                ..Default::default()
+            },
+            origin()
+        )
+        .await,
+        Err(Error::OutcomeUnknown { .. })
+    ));
+    for id in [old, old + 1] {
+        let record = e.store.change(id).unwrap().unwrap();
+        assert_eq!(record.finish.outcome, Outcome::Unknown);
+        assert!(record.new.vendor_id.is_none());
+        assert!(undo(&e, id, ChangeOptions::default()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn absent_network_can_settle_despite_other_unbound_create() {
+    let (e, _f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    let first = e.store.insert_pending(&c).unwrap();
+    let second = e.store.insert_pending(&c).unwrap();
+    assert_eq!(e.settle().await.unwrap().settled.len(), 2);
+    for id in [first, second] {
+        assert_eq!(
+            e.store.change(id).unwrap().unwrap().finish.outcome,
+            Outcome::Failed
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_unbound_create_can_settle_after_other_fails() {
+    let (e, f, _dir) = setup();
+    let e = e.with_settle_delay(Duration::ZERO);
+    let mut c = seed(&e);
+    c.action = Action::Create;
+    c.before = None;
+    c.vendor_id = None;
+    c.name = "Beta".into();
+    c.requested = settings(json!({"name":"Beta"}));
+    let first = e.store.insert_pending(&c).unwrap();
+    let vendor_id = f.create(Kind::Networks, &c.requested).await.unwrap();
+    c.existing_ids.push(vendor_id.clone());
+    let second = e.store.insert_pending(&c).unwrap();
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0002"]);
+    assert_eq!(e.settle().await.unwrap().settled, ["chg_0001"]);
+    assert_eq!(
+        e.store.change(second).unwrap().unwrap().finish.outcome,
+        Outcome::Failed
+    );
+    let record = e.store.change(first).unwrap().unwrap();
+    assert_eq!(record.finish.outcome, Outcome::Succeeded);
+    assert_eq!(record.new.vendor_id, Some(vendor_id));
+}
+
+#[tokio::test]
+async fn change_history_scrubs_both_resource_names() {
+    let (e, f, _dir) = setup();
+    let invented = ["invented", "secret"].join("-");
+    let requested = settings(json!({"name": invented, "secret": invented}));
+    let id = f.create(Kind::Networks, &requested).await.unwrap();
+    let mut i = intent(json!({"vlan":30}));
+    i.target = f.get(Kind::Networks, &id).await.unwrap();
+    let result = e
+        .change(i, &ChangeOptions::default(), origin())
+        .await
+        .unwrap();
+    assert_eq!(result.resource.unwrap()["name"], "[redacted]");
+    let output = e
+        .execute(
+            crate::catalog::find("changes_show").unwrap(),
+            Request {
+                inputs: settings(json!({"target":"chg_0001"})),
+                options: ChangeOptions::default(),
+                origin: origin(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["new"]["name"], "[redacted]");
+    assert_eq!(output["new"]["before"]["name"], "[redacted]");
+    assert_eq!(output["finish"]["after"]["name"], "[redacted]");
+    let record = row(&e);
+    assert_eq!(record.new.before.unwrap().name, invented);
+    assert_eq!(record.finish.after.unwrap().name, invented);
 }

@@ -30,7 +30,9 @@ pub struct ChangeResult {
     pub changes: Vec<FieldChange>,
     pub side_effects: Vec<FieldChange>,
     /// Differences in the official record, including requested changes under their official names.
-    /// Official changes are reported and are not reversed by undo.
+    /// Undo restores requested fields, which can also reverse their official differences.
+    /// It does not restore differences seen only in the official record.
+    /// An empty `official_changes` list with a warning means they could not be compared.
     pub official_changes: Vec<FieldChange>,
     pub side_effects_unknown: bool,
     pub warnings: Vec<String>,
@@ -353,11 +355,7 @@ impl Engine {
                 .filter(|other| other.id != c.id && other.new.action == Action::Create)
                 .filter_map(|other| other.new.vendor_id.clone())
                 .collect::<Vec<_>>();
-            let observation = if crate::store::newer_unbound_create(&c, &related) {
-                Ok((Outcome::Unknown, None))
-            } else {
-                self.observe(&c.new, old_enough, &claimed).await
-            };
+            let observation = self.observe(&c.new, old_enough, &claimed).await;
             let Ok((outcome, after)) = observation else {
                 result.warnings.push(format!(
                     "Could not read unsettled change {}",
@@ -383,7 +381,7 @@ impl Engine {
                 }
                 continue;
             }
-            if self.store.finish_settled(
+            match self.store.finish_settled(
                 c.id,
                 &Finish {
                     side_effects_unknown: Some(outcome == Outcome::Succeeded),
@@ -398,11 +396,10 @@ impl Engine {
                 },
                 &matching,
             )? {
-                result.settled.push(format_id(c.id));
-            } else if old_enough
-                || !crate::store::newer_unbound_create(&c, &self.store.related_changes(&matching)?)
-            {
-                result.remains_unknown(c.id);
+                crate::store::Settlement::Finished => result.settled.push(format_id(c.id)),
+                crate::store::Settlement::Superseded => result.remains_unknown(c.id),
+                crate::store::Settlement::Ambiguous if old_enough => result.remains_unknown(c.id),
+                crate::store::Settlement::Ambiguous => {}
             }
         }
         Ok(result)
@@ -664,6 +661,9 @@ impl Engine {
             warnings,
             undoable: false,
         };
+        if detail_missing && i.action == Action::Update {
+            result.warnings.push("The controller's official record was not available before the change; differences only shown there are unknown".into());
+        }
         let name = i
             .patch
             .get("name")
@@ -889,7 +889,9 @@ impl Engine {
                 Ok(Ok(Some(detail))) => {
                     resource.official = Some(redact::without_volatile(&detail, schema));
                 }
-                _ if self.adapter.expects_official_detail(resource) => {
+                _ if self.adapter.expects_official_detail(resource)
+                    && !(detail_missing && c.action == Action::Update) =>
+                {
                     result.warnings.push("The controller's official record could not be read after the change; differences only shown there are unknown".into());
                 }
                 _ => {}
@@ -923,7 +925,8 @@ impl Engine {
                 }
             }
         }
-        self.store
+        let finished = self
+            .store
             .finish_write(
                 id,
                 &Finish {
@@ -934,6 +937,10 @@ impl Engine {
                     error: error.map(|s| secrets.scrub(&s)),
                 },
                 secrets.value(redact::without_volatile_value(&i.inputs, schema), schema),
+                (c.action == Action::Create
+                    && c.vendor_id.is_none()
+                    && outcome == Outcome::Succeeded)
+                    .then_some(&c),
             )
             .map_err(|_| result_not_stored(id))?;
         result.warnings = result
@@ -941,7 +948,7 @@ impl Engine {
             .into_iter()
             .map(|s| secrets.scrub(&s))
             .collect();
-        if outcome != Outcome::Succeeded {
+        if outcome != Outcome::Succeeded || finished != crate::store::Settlement::Finished {
             return Err(unknown(id, result.warnings));
         }
         result.change_id = Some(format_id(id));

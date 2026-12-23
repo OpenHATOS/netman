@@ -20,7 +20,7 @@ pub use changes::{
     Action, Change, ChangeFilter, Finish, Interface, NewChange, Origin, Outcome, Scope, format_id,
     parse_id,
 };
-pub(crate) use changes::{newer_unbound_create, superseded};
+pub(crate) use changes::{Settlement, superseded};
 pub use expected::Expected;
 
 pub struct DbKey(Zeroizing<[u8; 32]>);

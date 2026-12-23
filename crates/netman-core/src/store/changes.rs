@@ -258,14 +258,14 @@ pub(crate) fn superseded(c: &Change, related: &[Change]) -> bool {
     })
 }
 
-pub(crate) fn newer_unbound_create(c: &Change, related: &[Change]) -> bool {
-    c.new.action == Action::Create
-        && c.new.vendor_id.is_none()
+fn other_unbound_create(id: i64, c: &NewChange, related: &[Change]) -> bool {
+    c.action == Action::Create
+        && c.vendor_id.is_none()
         && related.iter().any(|later| {
-            later.id > c.id
+            later.id != id
                 && later.new.action == Action::Create
                 && later.new.vendor_id.is_none()
-                && later.new.name == c.new.name
+                && later.new.name == c.name
                 && matches!(later.finish.outcome, Outcome::Pending | Outcome::Unknown)
         })
 }
@@ -278,6 +278,13 @@ fn related_changes(conn: &rusqlite::Connection, c: &NewChange) -> Result<Vec<Cha
          AND (json_extract(record, '$.new.address') IS NULL OR json_extract(record, '$.new.address')=?4)",
         params![c.scope.controller, c.kind.as_str(), c.scope.site, c.address],
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    Finished,
+    Superseded,
+    Ambiguous,
 }
 
 impl Store {
@@ -310,12 +317,23 @@ impl Store {
         self.finish_record(id, f, None, None).map(|_| ())
     }
 
-    pub(crate) fn finish_settled(&self, id: i64, f: &Finish, matching: &NewChange) -> Result<bool> {
+    pub(crate) fn finish_settled(
+        &self,
+        id: i64,
+        f: &Finish,
+        matching: &NewChange,
+    ) -> Result<Settlement> {
         self.finish_record(id, f, Some(matching), None)
     }
 
-    pub(crate) fn finish_write(&self, id: i64, f: &Finish, inputs: Value) -> Result<()> {
-        self.finish_record(id, f, None, Some(inputs)).map(|_| ())
+    pub(crate) fn finish_write(
+        &self,
+        id: i64,
+        f: &Finish,
+        inputs: Value,
+        matching: Option<&NewChange>,
+    ) -> Result<Settlement> {
+        self.finish_record(id, f, matching, Some(inputs))
     }
 
     pub(crate) fn record_created_id(&self, id: i64, vendor_id: &str) -> Result<()> {
@@ -342,7 +360,7 @@ impl Store {
         f: &Finish,
         matching: Option<&NewChange>,
         inputs: Option<Value>,
-    ) -> Result<bool> {
+    ) -> Result<Settlement> {
         if f.outcome == Outcome::Pending {
             return Err(Error::Storage(
                 "cannot finish a change with a pending outcome".into(),
@@ -356,10 +374,9 @@ impl Store {
         if matches!(c.finish.outcome, Outcome::Succeeded | Outcome::Failed) {
             return Err(Error::Storage("change already settled".into()));
         }
-        let superseded = if let Some(matching) = matching {
+        let settlement = if let Some(matching) = matching {
             let related = related_changes(&tx, matching)?;
-            superseded(&c, &related)
-                || newer_unbound_create(&c, &related)
+            if superseded(&c, &related)
                 || (c.new.action == Action::Create
                     && c.new.vendor_id.is_none()
                     && f.after.as_ref().is_some_and(|resource| {
@@ -370,11 +387,30 @@ impl Store {
                                 && later.new.vendor_id.as_deref() == Some(resource.id.as_str())
                         })
                     }))
+            {
+                Settlement::Superseded
+            } else if (f.outcome == Outcome::Succeeded
+                && other_unbound_create(id, &c.new, &related))
+                || (c.new.action == Action::Create
+                    && c.new.vendor_id.is_none()
+                    && f.after.as_ref().is_some_and(|resource| {
+                        related.iter().any(|later| {
+                            later.id != c.id
+                                && later.new.action == Action::Create
+                                && later.new.vendor_id.as_deref() == Some(resource.id.as_str())
+                        })
+                    }))
+            {
+                Settlement::Ambiguous
+            } else {
+                Settlement::Finished
+            }
         } else {
-            false
+            Settlement::Finished
         };
+        let superseded = settlement != Settlement::Finished;
         if superseded && c.finish.outcome == Outcome::Unknown {
-            return Ok(false);
+            return Ok(settlement);
         }
         let unknown = Finish {
             side_effects_unknown: None,
@@ -384,7 +420,7 @@ impl Store {
             error: None,
         };
         let f = if superseded { &unknown } else { f };
-        let delayed = matching.is_some() && !superseded;
+        let delayed = matching.is_some() && inputs.is_none() && !superseded;
         c.finish = f.clone();
         if let Some(inputs) = inputs {
             c.new.inputs = inputs;
@@ -407,7 +443,7 @@ impl Store {
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)?;
-        Ok(!superseded)
+        Ok(settlement)
     }
     /// Record a change to expected state alone.
     /// # Errors

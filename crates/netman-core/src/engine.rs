@@ -417,7 +417,7 @@ impl Engine {
         secrets: &redact::Secrets,
     ) -> Value {
         let schema = self.schema(resource.kind);
-        let mut result = json!({"id":resource.id,"name":resource.name,"settings": secrets.settings(&resource.settings, schema)});
+        let mut result = json!({"id":resource.id,"name":secrets.scrub(&resource.name),"settings": secrets.settings(&resource.settings, schema)});
         if show && let Some(official) = &resource.official {
             result["official"] = json!(secrets.settings(official, schema));
         }
@@ -446,11 +446,13 @@ impl Engine {
             redact::without_volatile_value(&change.new.inputs, schema),
             schema,
         );
+        change.new.name = secrets.scrub(&change.new.name);
         change.new.requested = secrets.settings(&change.new.requested, schema);
         for resource in [&mut change.new.before, &mut change.finish.after]
             .into_iter()
             .flatten()
         {
+            resource.name = secrets.scrub(&resource.name);
             resource.settings = secrets.settings(&resource.settings, schema);
             resource.official = resource
                 .official

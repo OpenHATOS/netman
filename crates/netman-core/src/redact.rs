@@ -167,32 +167,53 @@ impl Secrets {
     }
 
     pub(crate) fn scrub(&self, text: &str) -> String {
-        // Select matches longest first, using the original word boundaries.
-        // Existing redaction markers must survive repeated scrubbing.
-        let mut spans: Vec<_> = text
+        let mut output = text.to_owned();
+        // A replacement can produce another secret containing the redaction marker.
+        // Each pass consumes unredacted text or combines overlapping markers.
+        while let Some(scrubbed) = self.scrub_once(&output) {
+            output = scrubbed;
+        }
+        output
+    }
+
+    fn scrub_once(&self, text: &str) -> Option<String> {
+        // Select secret matches longest first, using the original word boundaries.
+        // A match wholly inside a redaction marker is already hidden.
+        let markers: Vec<_> = text
             .match_indices(REDACTED)
             .map(|(start, value)| (start, start + value.len()))
             .collect();
+        let mut spans = Vec::new();
         for secret in self.long.iter().chain(&self.short) {
             for (start, value) in text.match_indices(secret) {
                 let end = start + value.len();
                 if (secret.chars().count() >= 6 || whole_word(text, start, value.len()))
+                    && !markers.iter().any(|&(a, b)| a <= start && end <= b)
                     && !spans.iter().any(|&(a, b)| a < end && start < b)
                 {
                     spans.push((start, end));
                 }
             }
         }
+        if spans.is_empty() {
+            return None;
+        }
+        spans.extend(markers);
         spans.sort_unstable();
         let mut output = String::new();
         let mut offset = 0;
         for (start, end) in spans {
+            // Preserve a complete marker when a secret overlaps part of it.
+            if start < offset {
+                offset = offset.max(end);
+                continue;
+            }
             output.push_str(&text[offset..start]);
             output.push_str(REDACTED);
             offset = end;
         }
         output.push_str(&text[offset..]);
-        output
+        Some(output)
     }
 
     pub(crate) fn settings(&self, settings: &Settings, schema: &KindSchema) -> Settings {
@@ -253,6 +274,21 @@ mod tests {
             secret: &["x_*"],
             harmless: &[],
         }
+    }
+    #[test]
+    fn marker_inside_secret_is_scrubbed() {
+        let mut secrets = Secrets::default();
+        let invented = ["alpha", REDACTED, "omega"].concat();
+        let word = ["red", "acted"].concat();
+        secrets.collect(&json!({"x_one": invented, "x_two": word}), &schema());
+        let output = secrets.scrub(&format!("{invented} {word} {REDACTED}"));
+        assert_eq!(output, "[redacted] [redacted] [redacted]");
+        assert_eq!(secrets.scrub(&output), output);
+        let another = ["OTHER", "-invented"].concat();
+        secrets.collect(&json!({"x_three": another}), &schema());
+        let output = secrets.scrub(&format!("alpha{another}omega"));
+        assert_eq!(output, REDACTED);
+        assert_eq!(secrets.scrub(&output), output);
     }
     #[test]
     fn secrets_are_hidden_at_any_depth() {

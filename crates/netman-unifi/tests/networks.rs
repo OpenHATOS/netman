@@ -1067,7 +1067,13 @@ async fn reversal_can_clear_dhcp_endpoint_but_user_input_cannot() {
 
 #[tokio::test]
 async fn post_write_official_detail_is_kept() {
-    for status in [200, 404, 403] {
+    for (baseline_missing, status) in [
+        (false, 200),
+        (false, 404),
+        (false, 403),
+        (true, 200),
+        (true, 404),
+    ] {
         let fail = status != 200;
         let s = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1090,6 +1096,7 @@ async fn post_write_official_detail_is_kept() {
             let after = detail_state.load(Ordering::SeqCst)!=0;
             // The new value contains the old one, so redaction must replace the longer first.
             let invented = if after { "invented-0-longer" } else { "invented-0" };
+            if !after && baseline_missing { return ResponseTemplate::new(404); }
             if after && fail { return ResponseTemplate::new(status); }
             let short = if after { ["p", "in"].concat() } else { ["k", "ey"].concat() };
             ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented,"token":short,"note":format!("uses {invented} {short} pinwheel")}))
@@ -1100,7 +1107,7 @@ async fn post_write_official_detail_is_kept() {
                 state.fetch_xor(1, Ordering::SeqCst);
                 ok()
             })
-            .expect(if fail { 1 } else { 2 })
+            .expect(if fail || baseline_missing { 1 } else { 2 })
             .mount(&s)
             .await;
         let result = engine
@@ -1112,54 +1119,76 @@ async fn post_write_official_detail_is_kept() {
             .unwrap();
         assert_eq!(result["status"], "changed");
         assert_eq!(result["side_effects"], json!([]));
-        assert_eq!(result["warnings"].as_array().unwrap().iter().any(|w| w == "The controller's official record could not be read after the change; differences only shown there are unknown"), fail);
-        let history = engine
-            .execute(
-                find("changes_list").unwrap(),
-                request(json!({}), false, false),
-            )
-            .await
-            .unwrap();
-        let after = &history["items"][0]["finish"]["after"];
-        assert_eq!(after["settings"]["vlan"], 30);
-        assert_eq!(history["items"][0]["expected_after"]["vlan"], 30);
-        assert!(
-            history["items"][0]["expected_after"]
-                .get("officialOnly")
-                .is_none()
-        );
-        if fail {
-            assert_eq!(result["official_changes"], json!([]));
-            assert!(after["official"].is_null());
-        } else {
-            assert_eq!(after["official"]["officialOnly"], true);
+        if baseline_missing {
             assert_eq!(
-                history["items"][0]["new"]["before"]["official"]["officialOnly"],
-                false
-            );
-            let changes = result["official_changes"].as_array().unwrap();
-            assert_eq!(after["official"]["privateKey"], "[redacted]");
-            assert_eq!(
-                after["official"]["note"],
-                "uses [redacted] [redacted] pinwheel"
-            );
-            assert_eq!(
-                result["resource"]["official"]["note"],
-                "uses [redacted] [redacted] pinwheel"
-            );
-            assert!(changes.iter().any(|d| d["path"] == "privateKey"
-                && d["before"] == "[redacted]"
-                && d["after"] == "[redacted]"));
-            assert!(
-                changes
+                result["warnings"]
+                    .as_array()
+                    .unwrap()
                     .iter()
-                    .any(|d| d["path"] == "officialOnly" && d["after"] == true)
+                    .filter_map(Value::as_str)
+                    .filter(|warning| warning.contains("official record"))
+                    .collect::<Vec<_>>(),
+                [
+                    "The controller's official record was not available before the change; differences only shown there are unknown"
+                ]
             );
-            assert!(changes.iter().any(|d| d["path"] == "note"
-                && d["before"] == "uses [redacted] [redacted] pinwheel"
-                && d["after"] == "uses [redacted] [redacted] pinwheel"));
+            assert_eq!(result["official_changes"], json!([]));
+            continue;
+        }
+        assert_eq!(result["warnings"].as_array().unwrap().iter().any(|w| w == "The controller's official record could not be read after the change; differences only shown there are unknown"), fail);
+        assert_official_history(&engine, &result, fail).await;
+        if !fail {
             assert_official_undo(&engine, &s, &result).await;
         }
+    }
+}
+
+async fn assert_official_history(engine: &Engine, result: &Value, fail: bool) {
+    let history = engine
+        .execute(
+            find("changes_list").unwrap(),
+            request(json!({}), false, false),
+        )
+        .await
+        .unwrap();
+    let after = &history["items"][0]["finish"]["after"];
+    assert_eq!(after["settings"]["vlan"], 30);
+    assert_eq!(history["items"][0]["expected_after"]["vlan"], 30);
+    assert!(
+        history["items"][0]["expected_after"]
+            .get("officialOnly")
+            .is_none()
+    );
+    if fail {
+        assert_eq!(result["official_changes"], json!([]));
+        assert!(after["official"].is_null());
+    } else {
+        assert_eq!(after["official"]["officialOnly"], true);
+        assert_eq!(
+            history["items"][0]["new"]["before"]["official"]["officialOnly"],
+            false
+        );
+        let changes = result["official_changes"].as_array().unwrap();
+        assert_eq!(after["official"]["privateKey"], "[redacted]");
+        assert_eq!(
+            after["official"]["note"],
+            "uses [redacted] [redacted] pinwheel"
+        );
+        assert_eq!(
+            result["resource"]["official"]["note"],
+            "uses [redacted] [redacted] pinwheel"
+        );
+        assert!(changes.iter().any(|d| d["path"] == "privateKey"
+            && d["before"] == "[redacted]"
+            && d["after"] == "[redacted]"));
+        assert!(
+            changes
+                .iter()
+                .any(|d| d["path"] == "officialOnly" && d["after"] == true)
+        );
+        assert!(changes.iter().any(|d| d["path"] == "note"
+            && d["before"] == "uses [redacted] [redacted] pinwheel"
+            && d["after"] == "uses [redacted] [redacted] pinwheel"));
     }
 }
 
