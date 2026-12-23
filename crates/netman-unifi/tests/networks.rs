@@ -1088,9 +1088,10 @@ async fn post_write_official_detail_is_kept() {
         let detail_state = state.clone();
         Mock::given(method("GET")).and(path("/proxy/network/integration/v1/sites/site-42/networks/external-42")).respond_with(move |_: &wiremock::Request| {
             let after = detail_state.load(Ordering::SeqCst)!=0;
-            let invented = format!("invented-{}", u8::from(after));
+            // The new value contains the old one, so redaction must replace the longer first.
+            let invented = if after { "invented-0-longer" } else { "invented-0" };
             if after && fail { return ResponseTemplate::new(status); }
-            ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented}))
+            ResponseTemplate::new(200).set_body_json(json!({"id":"external-42","vlanId":if after {30} else {20},"officialOnly":after,"privateKey":invented,"note":format!("uses {invented}")}))
         }).mount(&s).await;
         Mock::given(method("PUT"))
             .and(path(format!("{LEGACY}/internal-42")))
@@ -1151,6 +1152,15 @@ async fn post_write_official_detail_is_kept() {
                     .unwrap()
                     .iter()
                     .any(|d| d["path"] == "officialOnly" && d["after"] == true)
+            );
+            assert!(
+                result["official_changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["path"] == "note"
+                        && d["before"] == "uses [redacted]"
+                        && d["after"] == "uses [redacted]")
             );
             assert_official_undo(&engine, &s, &result).await;
         }

@@ -211,21 +211,27 @@ fn change_text(value: &Value) -> io::Result<String> {
             diagnostic(writeln!(stderr, "warning: {}", cell(warning)))?;
         }
     }
-    if let Some(effects) = value["side_effects"].as_array() {
-        for effect in effects {
-            diagnostic(writeln!(stderr, "side effect: {}", field_change(effect)))?;
-        }
-    }
-    if let Some(effects) = value["official_changes"].as_array() {
-        for effect in effects {
-            diagnostic(writeln!(
-                stderr,
-                "official record difference: {}",
-                field_change(effect)
-            ))?;
-        }
+    for line in effect_lines(value) {
+        diagnostic(writeln!(stderr, "{line}"))?;
     }
     Ok(lines.join("\n"))
+}
+
+/// Differences beyond the request, one line each; empty when there are none.
+fn effect_lines(value: &Value) -> Vec<String> {
+    [
+        ("side_effects", "side effect"),
+        ("official_changes", "official record difference"),
+    ]
+    .into_iter()
+    .flat_map(|(field, label)| {
+        value[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(move |effect| format!("{label}: {}", field_change(effect)))
+    })
+    .collect()
 }
 
 pub fn result(
@@ -290,6 +296,23 @@ pub fn error(failure: &Failure, json_output: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_and_official_differences_are_labelled() {
+        let change = json!([{"path":"vlan","before":20,"after":30}]);
+        let shown = field_change(&change[0]);
+        assert_eq!(
+            effect_lines(&json!({"side_effects":change,"official_changes":change})),
+            [
+                format!("side effect: {shown}"),
+                format!("official record difference: {shown}")
+            ]
+        );
+        assert_eq!(
+            effect_lines(&json!({"side_effects":[],"official_changes":[]})),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn missing_create_resource_prints_id() {

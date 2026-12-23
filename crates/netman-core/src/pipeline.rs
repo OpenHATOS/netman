@@ -1046,6 +1046,9 @@ impl Engine {
                     &mut secrets,
                     false,
                 );
+                // Longest first, so no secret is left partly visible.
+                secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                secrets.dedup();
             }
             if let (Some(before), Some(after)) = (
                 c.before.as_ref().and_then(|r| r.official.as_ref()),
