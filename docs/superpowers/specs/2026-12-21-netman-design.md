@@ -88,7 +88,7 @@ This follows the approach of an earlier project: an age identity held in a PIV s
 - **`keys.toml`** lists the enrolled keys: serial, slot, label, and the public age identity and recipient. It holds no secrets.
 - **`config.toml.age`** holds the config text, the named secrets and a random 256-bit database key, encrypted to every enrolled key. It also holds its own copy of the enrolled key list. netman encrypts only to keys that are in both lists, so a key added to a copy of `keys.toml` never gains access. Such keys are reported.
 - **`netman.db`** is encrypted with SQLCipher using that database key.
-- `netman key add`, `key list` and `key remove` manage keys. Adding or removing one encrypts the config again for the new set, writing a new file and swapping it in. The last key cannot be removed. Removing a key does not protect old backups that key could open, and the command says so.
+- `netman key add`, `key list` and `key remove` manage keys. Adding or removing one encrypts the config again for the new set, writing a new file and swapping it in. The last key cannot be removed. Removing a key also gives the database a new key, so the removed key cannot open later copies of it. If this is interrupted, including after saving the reduced key list, netman finishes re-encryption and database key rotation the next time it opens the database. Removal does not protect old backups that key could open, or secrets it could already read. The command says so and advises replacing the controller's API key if the YubiKey was lost.
 
 **What this protects.** A stolen disk or backup is unreadable without a YubiKey, and netman stops when the key is pulled out.
 
@@ -159,7 +159,7 @@ Resources are named by display name or ID. If a name matches more than one resou
 | Encrypted database | `$XDG_DATA_HOME/netman/netman.db`, default `~/.local/share/netman/netman.db` |
 | Socket | `$XDG_RUNTIME_DIR/netman/netman.sock` |
 
-The data directory is used because the change log and expected state must last. Directories are created with mode 0700 and files with 0600. A backup needs the first three files and an enrolled YubiKey. `--config-dir`, `--db` and `--socket` override the paths for tests.
+The data directory is used because the change log and expected state must last. Directories are created with mode 0700 and files with 0600. A backup needs the first three files and an enrolled YubiKey. Stop the service before copying `netman.db`, or recent changes still in `netman.db-wal` can be missing from the copy. `--config-dir`, `--db` and `--socket` override the paths for tests.
 
 ```toml
 default_controller = "home"
@@ -190,7 +190,7 @@ auth_header_secret = "otlp-auth"
 5. In one database transaction, save the outcome and update expected state.
 6. Send telemetry.
 
-Outcomes are `succeeded`, `failed` or `unknown`. `unknown` means the request may have reached the controller but no answer came, for example when the change cut the connection. A record still `pending` when the service starts is also treated as `unknown`. When the controller is next reachable, netman reads the resource back and settles an `unknown` change as succeeded or failed. It never resends one. Actions that cannot be checked stay `unknown`.
+Outcomes are `succeeded`, `failed` or `unknown`. `unknown` means the request may have reached the controller but no answer came, for example when the change cut the connection. A record still `pending` when the service starts is also treated as `unknown`. When the controller is next reachable, netman reads the resource back and settles an `unknown` change as succeeded or failed. It never resends one. Actions that cannot be checked stay `unknown`. They block further changes to the same resource during the settle delay or while the state cannot be read. After the delay and a successful read, they warn and remain unavailable for undo. A later successful change to the resource also ends the blocking. A create with no returned ID can settle by name only when every sent field matches, except secret fields unavailable in clear text, and no other create in scope owns that ID. Undo warns when the original create was matched by name.
 
 **Already as requested (my call):** a change command means "this is what I want". If the network already matches, nothing is sent. If expected state differs, it is updated and that is recorded, so a later `state apply` does not reverse what the caller just asked for. If both match, netman reports "no change" and records nothing.
 
@@ -253,7 +253,7 @@ SQLite is the permanent record. The telemetry server may expire old data, so it 
 ## Output for scripts and agents
 
 - Readable tables by default, `--json` for a stable JSON form. Data goes to stdout and messages to stderr.
-- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift found by `state diff`, 4 conflict, 5 outcome unknown, 6 refused by the connection guard, 7 locked.
+- Exit codes: 0 success, 1 failure, 2 bad usage, 3 drift found by `state diff`, 4 conflict, 5 outcome unknown or earlier change unsettled, 6 refused by the connection guard or protected network, 7 locked.
 - No interactive prompts, other than in `init` and the editor opened by `config edit`.
 - MCP results use the same JSON. Change results include the change ID, the difference, and whether it can be undone.
 - An agent skill in `skills/netman/SKILL.md` teaches the workflow: look, change, verify, undo if wrong.
@@ -276,11 +276,33 @@ SQLite is the permanent record. The telemetry server may expire old data, so it 
 5. Expected state: adopt, set, diff and apply.
 6. Agent skill, README and install instructions.
 
+## Confirmed by the live read check
+
+Run on 2026-12-22 against a UniFi OS gateway running Network 11.1, with a real YubiKey. Only reads were sent.
+
+- One API key reads all eleven kinds, through the official API and the undocumented one. No second login is needed for reads.
+- Every network and WiFi network has an `external_id`, which links the two APIs.
+- Unlocking needs no PIN or touch. After the key is unplugged the service ends in under two seconds, and commands exit 7. When the key is back, the next command works with no other step.
+- Other YubiKey software, such as `ykman`, resets the card. PC/SC reports a reset and a removal differently, so a reset does not lock netman.
+- Device records hold secrets whose names do not start with `x_`, such as a syslog key and a guest token. Secret names are matched by ending as well.
+- Many fields of devices, ports and clients change by themselves within seconds. They are treated as live status and never count as changes.
+
+## Confirmed by the live write test
+
+Run on 2026-12-22 on the same gateway, with one test network that was removed afterwards.
+
+- An API key can create, update and delete networks. No second login is needed.
+- A partial update through the undocumented API changes only the fields sent. Changing the VLAN alone left every other setting as it was, including the domain name and the IPv6 router priority set just before.
+- Undoing a delete creates the network again with the same settings and a new ID.
+- For a moment after a network is created, official reads can fail: the network's own detail record, and once the list of firewall zones with HTTP 422. Reads are therefore tried again for up to about four seconds. Writes are never repeated.
+- After the test, all networks, WiFi networks, firewall zones and firewall policies were identical to before.
+- The first two runs stopped at those failed reads. The third passed from start to end.
+
 ## Unverified
 
-- Ubiquiti's own documentation site could not be read. unifly 0.16.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.
+- Ubiquiti's own documentation site could not be read. unifly 0.17.0 includes an API description labelled 11.1.61. It has create, update and delete for networks, WiFi, DNS, firewall policies and zones, and ACL rules. It has none for port forwards, DHCP reservations or switch port settings, which need the undocumented API.
 - Whether an API key can write reservations, port forwards and port settings through the undocumented API on this version. Reading with a key is reported to work. Step 1 confirms versions and reads, and each kind's writes are confirmed by a live test before it ships. Port settings cannot be tested under the live test rules, so they need the owner's agreement to a test on a named port. An operation that does not work is left out and reported to the owner. No second login method is added without asking.
-- `unifly-api` 0.16.0 declares Rust 1.94 as its minimum. The workspace uses edition 2024 and the same minimum.
+- `unifly-api` 0.17.0 declares Rust 1.94 as its minimum. The owner chose a newer minimum for netman, Rust 1.100, with edition 2024. The live tests ran with `unifly-api` 0.16.0; the request, error and TLS code that netman uses is the same in 0.17.0.
 
 ## Left to the builder
 

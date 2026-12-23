@@ -8,10 +8,11 @@ CREATE TABLE changes (
 CREATE TABLE resources (
     controller TEXT NOT NULL,
     site TEXT NOT NULL,
+    address TEXT NOT NULL,
     kind TEXT NOT NULL,
     vendor_id TEXT NOT NULL,
     netman_id TEXT NOT NULL,
     settings TEXT,
-    PRIMARY KEY (controller, site, kind, vendor_id)
+    PRIMARY KEY (controller, site, address, kind, vendor_id)
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

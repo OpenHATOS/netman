@@ -11,6 +11,7 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -25,6 +26,13 @@ pub trait KeySource: Send + Sync {
         keys: &KeyFile,
         ciphertext: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, EnrolledKey, Box<dyn Presence>)>;
+
+    /// Read enrollment metadata for a slot.
+    /// # Errors
+    /// Returns an error if the slot is unavailable or unsuitable.
+    fn read_slot(&self, serial: u32, slot: u8, label: &str) -> Result<EnrolledKey> {
+        crate::yubikey::read_slot(serial, slot, label)
+    }
 }
 
 pub trait Presence: Send + Sync {
@@ -43,6 +51,10 @@ struct Plaintext {
     version: u32,
     config: Zeroizing<String>,
     database_key: Zeroizing<String>,
+    #[serde(default)]
+    database_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_database_key: Option<Zeroizing<String>>,
     secrets: BTreeMap<String, Zeroizing<String>>,
     enrolled_keys: Vec<EnrolledKey>,
 }
@@ -54,14 +66,28 @@ pub struct Vault {
     plaintext: Plaintext,
     config: Config,
     database_key: Zeroizing<[u8; 32]>,
+    next_database_key: Option<Zeroizing<[u8; 32]>>,
     unlocked_by: EnrolledKey,
-    presence: Box<dyn Presence>,
+    presence: Arc<dyn Presence>,
+    key_removal_touched: bool,
+    database_warning: bool,
+}
+
+fn contains_recipient(keys: &[EnrolledKey], key: &EnrolledKey) -> bool {
+    keys.iter().any(|entry| entry.recipient == key.recipient)
+}
+
+fn decode_db_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mut raw = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(encoded.as_bytes(), raw.as_mut())
+        .map_err(|_| Error::Config("invalid database key".into()))?;
+    Ok(raw)
 }
 
 fn ignored_keys(keys: &KeyFile, plaintext: &Plaintext) -> Vec<EnrolledKey> {
     keys.keys
         .iter()
-        .filter(|key| !plaintext.enrolled_keys.contains(key))
+        .filter(|key| !contains_recipient(&plaintext.enrolled_keys, key))
         .cloned()
         .collect()
 }
@@ -152,7 +178,7 @@ fn create_files(
     paths: &VaultPaths,
     key_file: NamedTempFile,
     config_file: NamedTempFile,
-) -> Result<()> {
+) -> Result<(fs::File, fs::File)> {
     let installed_keys = create_file(key_file, &paths.keys)?;
     let result = sync_parent(&paths.keys).and_then(|()| {
         let installed_config = create_file(config_file, &paths.config)?;
@@ -160,12 +186,12 @@ fn create_files(
             remove_created(&paths.config, &installed_config)?;
             return Err(error);
         }
-        Ok(())
+        Ok(installed_config)
     });
     if result.is_err() {
         remove_created(&paths.keys, &installed_keys)?;
     }
-    result
+    result.map(|config| (installed_keys, config))
 }
 
 impl Vault {
@@ -173,6 +199,18 @@ impl Vault {
     /// # Errors
     /// Returns an error for invalid configuration, enrollment or existing files.
     pub fn create(paths: &VaultPaths, keys: KeyFile, config_text: &str) -> Result<()> {
+        Self::create_with_files(paths, keys, config_text).map(drop)
+    }
+
+    /// Create a vault and return the installed key and configuration file handles
+    /// so setup can identify its own files during a subsequent rollback.
+    /// # Errors
+    /// Returns an error for invalid configuration, enrollment or existing files.
+    pub fn create_with_files(
+        paths: &VaultPaths,
+        keys: KeyFile,
+        config_text: &str,
+    ) -> Result<(fs::File, fs::File)> {
         parse_config(config_text)?;
         keys.validate()?;
         if paths.keys.try_exists().map_err(storage)?
@@ -188,6 +226,8 @@ impl Vault {
             version: 1,
             config: Zeroizing::new(config_text.into()),
             database_key: Zeroizing::new(hex::encode(database_key.as_slice())),
+            next_database_key: None,
+            database_created: Some(false),
             secrets: BTreeMap::new(),
             enrolled_keys: keys.keys.clone(),
         };
@@ -207,7 +247,7 @@ impl Vault {
         let keys = KeyFile::load(&paths.keys)?;
         let ciphertext = fs::read(&paths.config).map_err(storage)?;
         let (bytes, unlocked_by, presence) = source.unlock(&keys, &ciphertext)?;
-        if !keys.keys.contains(&unlocked_by) || !presence.is_present() {
+        if !contains_recipient(&keys.keys, &unlocked_by) || !presence.is_present() {
             return Err(Error::Locked("enrolled key is unavailable".into()));
         }
         let text = std::str::from_utf8(&bytes)
@@ -222,9 +262,12 @@ impl Vault {
         for name in plaintext.secrets.keys() {
             valid_name(name)?;
         }
-        let mut database_key = Zeroizing::new([0u8; 32]);
-        hex::decode_to_slice(plaintext.database_key.as_bytes(), database_key.as_mut())
-            .map_err(|_| Error::Config("invalid database key".into()))?;
+        let database_key = decode_db_key(&plaintext.database_key)?;
+        let next_database_key = plaintext
+            .next_database_key
+            .as_deref()
+            .map(|key| decode_db_key(key))
+            .transpose()?;
         Ok(Self {
             paths: paths.clone(),
             keys,
@@ -232,8 +275,11 @@ impl Vault {
             plaintext,
             config,
             database_key,
+            next_database_key,
             unlocked_by,
-            presence,
+            presence: Arc::from(presence),
+            key_removal_touched: false,
+            database_warning: false,
         })
     }
 
@@ -248,6 +294,23 @@ impl Vault {
     #[must_use]
     pub fn db_key(&self) -> Zeroizing<[u8; 32]> {
         self.database_key.clone()
+    }
+
+    #[must_use]
+    pub fn next_db_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.next_database_key.clone()
+    }
+
+    /// Promote the pending database key after the database has been rekeyed.
+    /// # Errors
+    /// Returns an error if saving the vault fails.
+    pub fn finish_db_key_change(&mut self) -> Result<()> {
+        let mut plaintext = self.plaintext.clone();
+        if let Some(next) = plaintext.next_database_key.take() {
+            plaintext.database_key = next;
+            self.save(plaintext)?;
+        }
+        Ok(())
     }
 
     /// Fetch a named secret.
@@ -287,12 +350,20 @@ impl Vault {
             keys: keys
                 .keys
                 .iter()
-                .filter(|key| self.plaintext.enrolled_keys.contains(key) || added == Some(*key))
-                .cloned()
+                .filter_map(|key| {
+                    self.plaintext
+                        .enrolled_keys
+                        .iter()
+                        .find(|sealed| sealed.recipient == key.recipient)
+                        .or_else(|| added.filter(|entry| entry.recipient == key.recipient))
+                        .cloned()
+                })
                 .collect(),
         };
         eligible.validate()?;
-        if keys.keys.contains(&self.unlocked_by) && !eligible.keys.contains(&self.unlocked_by) {
+        if contains_recipient(&keys.keys, &self.unlocked_by)
+            && !contains_recipient(&eligible.keys, &self.unlocked_by)
+        {
             return Err(Error::Storage(
                 "cannot save vault without the unlocking key".into(),
             ));
@@ -303,14 +374,22 @@ impl Vault {
     fn save(&mut self, mut plaintext: Plaintext) -> Result<()> {
         self.refresh_keys()?;
         let recipients = self.recipients(&self.keys, None)?;
-        plaintext.enrolled_keys.clone_from(&recipients.keys);
+        self.prepare_recipients(&mut plaintext, &recipients, false)?;
         let file = stage_config(&self.paths.config, &recipients, &plaintext)?;
         self.install_plaintext(file, plaintext)
     }
 
     fn install_plaintext(&mut self, file: NamedTempFile, plaintext: Plaintext) -> Result<()> {
+        let database_key = decode_db_key(&plaintext.database_key)?;
+        let next_database_key = plaintext
+            .next_database_key
+            .as_deref()
+            .map(|key| decode_db_key(key))
+            .transpose()?;
         file.persist(&self.paths.config)
             .map_err(|error| storage(error.error))?;
+        self.database_key = database_key;
+        self.next_database_key = next_database_key;
         self.plaintext = plaintext;
         self.ignored_keys = ignored_keys(&self.keys, &self.plaintext);
         sync_parent(&self.paths.config)
@@ -320,7 +399,10 @@ impl Vault {
     /// # Errors
     /// Returns an error if parsing or saving fails.
     pub fn set_config_text(&mut self, text: &str) -> Result<()> {
-        let config = parse_config(text)?;
+        let config = parse_config(text).map_err(|error| match error {
+            Error::Usage(message) | Error::Config(message) => Error::ConfigRejected(message),
+            other => other,
+        })?;
         let mut plaintext = self.plaintext.clone();
         plaintext.config = Zeroizing::new(text.into());
         let result = self.save(plaintext);
@@ -361,7 +443,9 @@ impl Vault {
         let mut keys = self.keys.clone();
         // An explicitly enrolled key can already be in the untrusted public list.
         let added = key.clone();
-        if !keys.keys.contains(&key) || self.plaintext.enrolled_keys.contains(&key) {
+        if !contains_recipient(&keys.keys, &key)
+            || contains_recipient(&self.plaintext.enrolled_keys, &key)
+        {
             keys.keys.push(key);
         }
         self.change_keys(keys, Some(&added))
@@ -372,18 +456,56 @@ impl Vault {
     /// Returns an error for unknown or final keys, or failed save.
     pub fn remove_key(&mut self, serial: u32) -> Result<()> {
         self.refresh_keys()?;
-        let mut keys = self.keys.clone();
-        keys.keys.retain(|key| key.serial != serial);
-        if keys.keys.len() == self.keys.keys.len() {
+        let removed: Vec<_> = self
+            .keys
+            .keys
+            .iter()
+            .chain(&self.plaintext.enrolled_keys)
+            .filter(|key| key.serial == serial)
+            .map(|key| key.recipient.as_str())
+            .collect();
+        if removed.is_empty() {
             return Err(Error::Config("unknown key serial".into()));
         }
+        let mut keys = self.keys.clone();
+        keys.keys
+            .retain(|key| !removed.contains(&key.recipient.as_str()));
+        if self.next_db_key().is_some() {
+            return Err(Error::Storage("database key change is unfinished".into()));
+        }
         self.change_keys(keys, None)
+    }
+
+    // Saving after an interrupted list update also drops sealed recipients.
+    // Such a save must rotate the database key just like an explicit removal.
+    fn prepare_recipients(
+        &self,
+        plaintext: &mut Plaintext,
+        recipients: &KeyFile,
+        removing: bool,
+    ) -> Result<()> {
+        let dropped = self
+            .plaintext
+            .enrolled_keys
+            .iter()
+            .any(|key| !contains_recipient(&recipients.keys, key));
+        if removing || dropped {
+            if plaintext.next_database_key.is_some() {
+                return Err(Error::Storage("database key change is unfinished".into()));
+            }
+            let mut next = Zeroizing::new([0; 32]);
+            getrandom::fill(next.as_mut())
+                .map_err(|_| Error::Storage("cannot generate database key".into()))?;
+            plaintext.next_database_key = Some(Zeroizing::new(hex::encode(next.as_slice())));
+        }
+        plaintext.enrolled_keys.clone_from(&recipients.keys);
+        Ok(())
     }
 
     fn change_keys(&mut self, keys: KeyFile, added: Option<&EnrolledKey>) -> Result<()> {
         let recipients = self.recipients(&keys, added)?;
         let mut plaintext = self.plaintext.clone();
-        plaintext.enrolled_keys.clone_from(&recipients.keys);
+        self.prepare_recipients(&mut plaintext, &recipients, added.is_none())?;
         let config_file = stage_config(&self.paths.config, &recipients, &plaintext)?;
         let key_file = keys.stage(&self.paths.keys)?;
         // Keep at least one common recipient through either intermediate on-disk state.
@@ -401,9 +523,54 @@ impl Vault {
         // the directory sync or subsequent ciphertext rename fails.
         file.persist(&self.paths.keys)
             .map_err(|error| storage(error.error))?;
+        self.key_removal_touched = true;
         self.keys = keys;
         self.ignored_keys = ignored_keys(&self.keys, &self.plaintext);
         sync_parent(&self.paths.keys)
+    }
+
+    pub(crate) fn begin_key_removal(&mut self) {
+        self.key_removal_touched = self.next_db_key().is_some();
+    }
+    pub(crate) fn warn_missing_database(&mut self) {
+        self.database_warning = true;
+    }
+    pub(crate) fn database_warning(&self) -> bool {
+        self.database_warning
+    }
+
+    pub(crate) fn key_removal_touched(&self) -> bool {
+        self.key_removal_touched
+    }
+
+    pub(crate) fn database_created(&self) -> Option<bool> {
+        self.plaintext.database_created
+    }
+
+    pub(crate) fn stage_interrupted_removal(&mut self) -> Result<()> {
+        self.refresh_keys()?;
+        if self
+            .plaintext
+            .enrolled_keys
+            .iter()
+            .any(|key| !contains_recipient(&self.keys.keys, key))
+        {
+            self.save(self.plaintext.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_database_created(&mut self) -> Result<()> {
+        if self.database_created() != Some(true) {
+            let mut plaintext = self.plaintext.clone();
+            plaintext.database_created = Some(true);
+            self.save(plaintext)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn presence(&self) -> Arc<dyn Presence> {
+        self.presence.clone()
     }
 
     #[must_use]
@@ -690,7 +857,11 @@ mod tests {
                 .remove_key(entry.serial)
                 .is_err()
         );
-        assert!(Vault::unlock(&paths, &source).is_ok());
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        assert!(
+            matches!(vault.remove_key(999), Err(Error::Config(message)) if message.contains("unknown key serial"))
+        );
+        assert!(vault.next_db_key().is_none());
     }
     #[test]
     fn failed_save_keeps_the_old_vault() {
@@ -754,24 +925,19 @@ mod tests {
 
     #[test]
     fn saves_refuse_to_drop_the_unlocking_key_or_all_recipients() {
-        let (_dir, paths, source, mut first) = setup();
+        let (_dir, paths, source, _) = setup();
         let (_, second) = key(2);
         let mut vault = Vault::unlock(&paths, &source).unwrap();
         vault.add_key(second.clone()).unwrap();
-        first.label = "tampered label".into();
-        KeyFile {
-            keys: vec![first.clone(), second],
-        }
-        .save(&paths.keys)
-        .unwrap();
-        let mut vault = Vault::unlock(&paths, &source).unwrap();
-        assert!(vault.ignored_keys() == [first.clone()]);
+        let (_, injected) = key(3);
+        // Model a source that claims an unsealed recipient unlocked the vault.
+        vault.unlocked_by = injected.clone();
         let ciphertext = fs::read(&paths.config).unwrap();
-        assert!(vault.set_secret("lab-key", SECRET.into()).is_err());
-        assert_eq!(fs::read(&paths.config).unwrap(), ciphertext);
-        KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
-        assert!(vault.set_secret("lab-key", SECRET.into()).is_err());
-        assert_eq!(fs::read(&paths.config).unwrap(), ciphertext);
+        for keys in [vec![injected.clone(), second], vec![injected]] {
+            KeyFile { keys }.save(&paths.keys).unwrap();
+            assert!(vault.set_secret("lab-key", SECRET.into()).is_err());
+            assert_eq!(fs::read(&paths.config).unwrap(), ciphertext);
+        }
     }
 
     #[test]
@@ -793,6 +959,7 @@ mod tests {
         KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
         let mut vault = Vault::unlock(&paths, &source).unwrap();
         vault.set_secret("lab-key", SECRET.into()).unwrap();
+        assert!(vault.next_db_key().is_some());
         let ciphertext = fs::read(&paths.config).unwrap();
         assert!(
             other
@@ -833,5 +1000,327 @@ mod tests {
             vault.set_secret(name, SECRET.into()).unwrap();
         }
         assert_eq!(vault.secret_names().len(), 3);
+    }
+
+    fn record(store: &netman_core::store::Store) -> i64 {
+        use netman_core::{
+            model::{Kind, Settings},
+            store::{Action, Interface, NewChange, Origin, Scope},
+        };
+        store
+            .insert_pending(&NewChange {
+                address: None,
+                scope: Scope {
+                    controller: "lab".into(),
+                    site: "test".into(),
+                },
+                operation: "test".into(),
+                action: Action::Create,
+                kind: Kind::Networks,
+                vendor_id: None,
+                name: "invented".into(),
+                inputs: "fixture".into(),
+                requested: Settings::new(),
+                before: None,
+                existing_ids: vec![],
+                origin: Origin {
+                    interface: Interface::Cli,
+                    os_user: "tester".into(),
+                    pid: 42,
+                    client: None,
+                    actor: None,
+                    reason: None,
+                },
+                forced: false,
+                undoes: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn legacy_vault_missing_database_warns_and_becomes_tracked() {
+        let (dir, paths, source, _) = setup();
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let mut legacy = vault.plaintext.clone();
+        legacy.database_created = None;
+        vault.save(legacy).unwrap();
+        drop(vault);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        assert_eq!(vault.database_created(), None);
+        let path = dir.path().join("db");
+        drop(crate::database::open(&mut vault, &path).unwrap());
+        assert!(vault.database_warning());
+        assert_eq!(vault.database_created(), Some(true));
+        fs::remove_file(&path).unwrap();
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        assert!(crate::database::open(&mut vault, &path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn removed_key_with_old_config_cannot_open_the_new_database() {
+        use netman_core::store::{DbKey, Store};
+        let (dir, paths, source, first) = setup();
+        let (_, second) = key(2);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        vault.add_key(second).unwrap();
+        let old = fs::read(&paths.config).unwrap();
+        let path = dir.path().join("db");
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        crate::database::remove_key(&mut vault, &store, first.serial).unwrap();
+        let id = record(&store);
+        drop(store);
+        let (bytes, _, _) = source.unlock(&KeyFile { keys: vec![first] }, &old).unwrap();
+        let plaintext: Plaintext = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let mut raw = Zeroizing::new([0; 32]);
+        hex::decode_to_slice(plaintext.database_key.as_bytes(), raw.as_mut()).unwrap();
+        assert!(Store::open(&path, &DbKey::from_bytes(*raw)).is_err());
+        assert!(
+            crate::database::open(&mut vault, &path)
+                .unwrap()
+                .change(id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn removal_recovers_after_each_step() {
+        use netman_core::store::{DbKey, Store};
+        for step in 1..=3 {
+            let (dir, paths, source, first) = setup();
+            let (other, second) = key(2);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            vault.add_key(second.clone()).unwrap();
+            let old = DbKey::from_bytes(*vault.db_key());
+            let path = dir.path().join("db");
+            let store = crate::database::open(&mut vault, &path).unwrap();
+            let id = record(&store);
+            if step == 1 {
+                KeyFile { keys: vec![second] }.save(&paths.keys).unwrap();
+            } else {
+                vault.remove_key(first.serial).unwrap();
+                if step == 3 {
+                    store
+                        .change_key(&DbKey::from_bytes(*vault.next_db_key().unwrap()))
+                        .unwrap();
+                }
+            }
+            drop(store);
+            let mut vault = Vault::unlock(&paths, &other).unwrap();
+            let store = crate::database::open(&mut vault, &path).unwrap();
+            assert!(store.change(id).unwrap().is_some());
+            assert!(vault.next_db_key().is_none());
+            assert!(Vault::unlock(&paths, &source).is_err());
+            assert!(
+                source
+                    .unlock(
+                        &KeyFile { keys: vec![first] },
+                        &fs::read(&paths.config).unwrap()
+                    )
+                    .is_err()
+            );
+            drop(store);
+            assert!(Store::open(&path, &old).is_err());
+            assert!(
+                Vault::unlock(&paths, &other)
+                    .unwrap()
+                    .next_db_key()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn open_completes_interrupted_removal() {
+        use netman_core::store::{DbKey, Store};
+        for created in [Some(true), Some(false), None] {
+            let (dir, paths, source, first) = setup();
+            let (other, second) = key(2);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            vault.add_key(second.clone()).unwrap();
+            let old = DbKey::from_bytes(*vault.db_key());
+            let path = dir.path().join("db");
+            drop(Store::open(&path, &old).unwrap());
+            let mut plaintext = vault.plaintext.clone();
+            plaintext.database_created = created;
+            vault.save(plaintext).unwrap();
+            KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+            drop(vault);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            drop(crate::database::open(&mut vault, &path).unwrap());
+            assert!(Store::open(&path, &old).is_err(), "{created:?}");
+            assert!(
+                other
+                    .unlock(
+                        &KeyFile { keys: vec![second] },
+                        &fs::read(&paths.config).unwrap()
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_add_keeps_original_recipient() {
+        let (dir, paths, source, first) = setup();
+        let (_, second) = key(2);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let path = dir.path().join("db");
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        let id = record(&store);
+        drop(store);
+        vault.add_key(second).unwrap();
+        // Addition replaces the ciphertext before installing the expanded key list.
+        KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+        drop(vault);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        assert!(store.change(id).unwrap().is_some());
+        assert!(Vault::unlock(&paths, &source).is_ok());
+    }
+
+    #[test]
+    fn failed_database_change_can_be_retried() {
+        use netman_core::store::{DbKey, Store};
+        let (dir, paths, source, first) = setup();
+        let (other, second) = key(2);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        vault.add_key(second).unwrap();
+        let path = dir.path().join("db");
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        let id = record(&store);
+        let old = DbKey::from_bytes(*vault.db_key());
+        let blocker = Store::open(&path, &old).unwrap();
+        assert!(crate::database::remove_key(&mut vault, &store, first.serial).is_err());
+        assert!(vault.next_db_key().is_some());
+        assert!(blocker.change(id).unwrap().is_some());
+        assert!(Vault::unlock(&paths, &source).is_err());
+        drop(blocker);
+        drop(store);
+        let mut vault = Vault::unlock(&paths, &other).unwrap();
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        assert!(vault.next_db_key().is_none());
+        assert!(store.change(id).unwrap().is_some());
+        drop(store);
+        assert!(
+            matches!(Store::open(&path, &old), Err(Error::Storage(message)) if message.contains("key"))
+        );
+    }
+
+    #[test]
+    fn finish_pending_after_save_and_retry() {
+        use netman_core::store::{DbKey, Store};
+        for failure in 0..=2 {
+            let (dir, paths, source, first) = setup();
+            let (_, second) = key(2);
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            vault.add_key(second).unwrap();
+            let old = DbKey::from_bytes(*vault.db_key());
+            let path = dir.path().join("db");
+            let store = crate::database::open(&mut vault, &path).unwrap();
+            let id = record(&store);
+            KeyFile { keys: vec![first] }.save(&paths.keys).unwrap();
+            vault.set_secret("lab-key", SECRET.into()).unwrap();
+            assert!(vault.next_db_key().is_some());
+            if failure == 1 {
+                let blocker = Store::open(&path, &old).unwrap();
+                assert!(crate::database::finish_pending(&mut vault, &store).is_err());
+                assert!(vault.next_db_key().is_some());
+                drop(blocker);
+            } else if failure == 2 {
+                // Rekey succeeds but refresh_keys cannot load enrollment.
+                let saved_keys = fs::read(&paths.keys).unwrap();
+                fs::remove_file(&paths.keys).unwrap();
+                assert!(crate::database::finish_pending(&mut vault, &store).is_err());
+                assert!(vault.next_db_key().is_some());
+                assert!(store.change(id).unwrap().is_some());
+                fs::write(&paths.keys, saved_keys).unwrap();
+            }
+            crate::database::finish_pending(&mut vault, &store).unwrap();
+            assert!(vault.next_db_key().is_none());
+            assert!(store.change(id).unwrap().is_some());
+            crate::database::finish_pending(&mut vault, &store).unwrap();
+            drop(store);
+            assert!(Store::open(&path, &old).is_err());
+            let mut vault = Vault::unlock(&paths, &source).unwrap();
+            assert!(vault.next_db_key().is_none());
+            assert!(
+                crate::database::open(&mut vault, &path)
+                    .unwrap()
+                    .change(id)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn second_removal_finishes_the_first() {
+        let (dir, paths, source, first) = setup();
+        let (second_source, second) = key(2);
+        let (third_source, third) = key(3);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        vault.add_key(second.clone()).unwrap();
+        vault.add_key(third).unwrap();
+        let path = dir.path().join("db");
+        let store = crate::database::open(&mut vault, &path).unwrap();
+        let id = record(&store);
+        let old = vault.db_key();
+        vault.remove_key(first.serial).unwrap();
+        let next = vault.next_db_key().unwrap();
+        crate::database::remove_key(&mut vault, &store, second.serial).unwrap();
+        assert!(vault.next_db_key().is_none());
+        assert_ne!(*vault.db_key(), *next);
+        assert!(store.change(id).unwrap().is_some());
+        assert!(Vault::unlock(&paths, &third_source).is_ok());
+        assert!(Vault::unlock(&paths, &source).is_err());
+        assert!(Vault::unlock(&paths, &second_source).is_err());
+        drop(store);
+        for key in [old, next] {
+            assert!(
+                matches!(netman_core::store::Store::open(&path, &netman_core::store::DbKey::from_bytes(*key)), Err(Error::Storage(message)) if message.contains("key"))
+            );
+        }
+    }
+
+    #[test]
+    fn relabelled_key_still_saves_and_keeps_every_recipient() {
+        let (_dir, paths, source, mut first) = setup();
+        let (other, second) = key(2);
+        let mut vault = Vault::unlock(&paths, &source).unwrap();
+        vault.add_key(second.clone()).unwrap();
+        first.label = "new label".into();
+        KeyFile {
+            keys: vec![first, second],
+        }
+        .save(&paths.keys)
+        .unwrap();
+        vault.set_secret("lab-key", SECRET.into()).unwrap();
+        assert_eq!(vault.plaintext.enrolled_keys[0].label, "test-1");
+        assert!(vault.ignored_keys().is_empty());
+        for identity in [&source, &other] {
+            assert_eq!(
+                Vault::unlock(&paths, identity)
+                    .unwrap()
+                    .secret("lab-key")
+                    .unwrap()
+                    .expose_secret(),
+                SECRET
+            );
+        }
+        let (third_source, third) = key(3);
+        vault.add_key(third).unwrap();
+        assert_eq!(vault.plaintext.enrolled_keys[0].label, "test-1");
+        for identity in [&source, &other, &third_source] {
+            assert_eq!(
+                Vault::unlock(&paths, identity)
+                    .unwrap()
+                    .secret("lab-key")
+                    .unwrap()
+                    .expose_secret(),
+                SECRET
+            );
+        }
     }
 }
